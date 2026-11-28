@@ -20,10 +20,31 @@ export interface HisaarDesktopApi {
     centralAuth?: string;
     products?: Record<string, string>;
   };
-  getStatus?: () => Promise<unknown>;
+  getStatus?: () => Promise<{ connectivity?: string } | unknown>;
+  getStatusSync?: () => { connectivity?: string } | null;
+  status?: { connectivity?: string } | null;
   syncNow?: () => Promise<unknown>;
   returnToPortal?: () => Promise<unknown>;
   getSession?: () => Promise<unknown>;
+}
+
+export function getDesktopConnectivity(productCode = 'HMS'): string {
+  const desktop = getHisaarDesktop();
+  if (!desktop) return 'unknown';
+  try {
+    const snap = desktop.getStatusSync?.() || desktop.status;
+    const products = (snap as { productConnectivity?: Record<string, string> } | null)
+      ?.productConnectivity;
+    const code = String(productCode || '').toUpperCase();
+    if (products && code && products[code]) return String(products[code]);
+    return String((snap as { connectivity?: string } | null)?.connectivity || 'unknown');
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function isDesktopCloudOnline(productCode = 'HMS'): boolean {
+  return getDesktopConnectivity(productCode) === 'online';
 }
 
 declare global {

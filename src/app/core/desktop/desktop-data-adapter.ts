@@ -1,5 +1,9 @@
 import { Injectable } from '@angular/core';
-import { getHisaarDesktop, isHisaarDesktop } from './desktop-bridge';
+import {
+  getHisaarDesktop,
+  isDesktopCloudOnline,
+  isHisaarDesktop,
+} from './desktop-bridge';
 
 export type AdapterKind = 'web' | 'desktop';
 
@@ -21,6 +25,15 @@ export class DesktopDataAdapter {
 
   isAvailable(): boolean {
     return isHisaarDesktop() && typeof getHisaarDesktop()?.invoke === 'function';
+  }
+
+  preferLocalWrites(): boolean {
+    return this.isAvailable();
+  }
+
+  preferLocalReads(): boolean {
+    if (!this.isAvailable()) return false;
+    return !isDesktopCloudOnline();
   }
 
   async createPatient(
@@ -274,6 +287,35 @@ export class DesktopDataAdapter {
     payload: Record<string, unknown>,
   ): Promise<DataAdapterResult<{ localId: string; clientReturnId: string }>> {
     return this.invokeWrite('sales_returns.create', payload, 'DESKTOP_RETURN_FAILED');
+  }
+
+  async createPrescription(
+    payload: Record<string, unknown>,
+  ): Promise<DataAdapterResult<{ localId: string; clientPrescriptionId: string }>> {
+    const clientPrescriptionId = String(
+      payload['clientPrescriptionId'] || `hms-rx-${crypto.randomUUID()}`,
+    ).trim();
+    return this.invokeWrite(
+      'prescriptions.create',
+      {
+        ...payload,
+        clientPrescriptionId,
+        productCode: this.productCode,
+      },
+      'DESKTOP_PRESCRIPTION_FAILED',
+    );
+  }
+
+  async listExpenses(
+    params?: { limit?: number },
+  ): Promise<DataAdapterResult<{ items: unknown[] }>> {
+    return this.invokeRead('expenses.list', params || {}, 'DESKTOP_EXPENSES_LIST_FAILED');
+  }
+
+  async listSales(
+    params?: { limit?: number },
+  ): Promise<DataAdapterResult<{ items: unknown[] }>> {
+    return this.invokeRead('sales.list', params || {}, 'DESKTOP_SALES_LIST_FAILED');
   }
 
   async getPendingSyncCount(): Promise<number> {

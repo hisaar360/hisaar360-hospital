@@ -1028,6 +1028,23 @@ export class BackendService {
   }
 
   createPrescription(payload: Record<string, unknown>): Observable<ApiResponse<Prescription>> {
+    if (this.useDesktopLocal()) {
+      return from(this.desktopAdapter.createPrescription(payload)).pipe(
+        map((result) => {
+          if (!result.ok || !result.data) {
+            throw new Error(result.error?.message || 'Could not save prescription on this device.');
+          }
+          return this.desktopApiResponse({
+            _id: result.data.localId,
+            id: result.data.localId,
+            clientPrescriptionId: result.data.clientPrescriptionId,
+            syncState: 'pending',
+            localOnly: true,
+            ...payload,
+          } as unknown as Prescription);
+        }),
+      );
+    }
     return this.post<Prescription>(CONFIG.prescriptions, payload);
   }
 
@@ -1436,6 +1453,30 @@ export class BackendService {
     payload: CreateSalesReturnPayload,
     options?: { idempotencyKey?: string; skipLoader?: boolean },
   ): Observable<SalesReturn> {
+    if (this.useDesktopLocal()) {
+      const clientReturnId =
+        String((payload as { clientReturnId?: string }).clientReturnId || '').trim() ||
+        `hms-ret-${crypto.randomUUID()}`;
+      return from(
+        this.desktopAdapter.createSalesReturn({
+          ...(payload as unknown as Record<string, unknown>),
+          clientReturnId,
+        }),
+      ).pipe(
+        map((result) => {
+          if (!result.ok || !result.data) {
+            throw new Error(result.error?.message || 'Could not save return on this device.');
+          }
+          return {
+            _id: result.data.localId,
+            id: result.data.localId,
+            clientReturnId: result.data.clientReturnId,
+            syncState: 'pending',
+            localOnly: true,
+          } as unknown as SalesReturn;
+        }),
+      );
+    }
     const headers: Record<string, string> = {
       ...this.idempotencyHeaders(options?.idempotencyKey),
     };
@@ -1953,6 +1994,30 @@ export class BackendService {
   }
 
   createEncounterFromAppointment(appointmentId: string): Observable<ApiResponse<Encounter>> {
+    if (this.useDesktopLocal()) {
+      return from(
+        this.desktopAdapter.createOpdVisit({
+          patientLocalId: '',
+          appointmentId,
+          clientEncounterId: `hms-opd-${crypto.randomUUID()}`,
+          visitedAt: new Date().toISOString(),
+        }),
+      ).pipe(
+        map((result) => {
+          if (!result.ok || !result.data) {
+            throw new Error(result.error?.message || 'Could not open OPD visit on this device.');
+          }
+          return this.desktopApiResponse({
+            _id: result.data.localId,
+            id: result.data.localId,
+            clientEncounterId: result.data.clientVisitId,
+            appointmentId,
+            syncState: 'pending',
+            localOnly: true,
+          } as unknown as Encounter);
+        }),
+      );
+    }
     return this.post<Encounter>(`${CONFIG.encounters}/from-appointment`, { appointmentId });
   }
 
@@ -1987,6 +2052,21 @@ export class BackendService {
   }
 
   getExpenses(params?: Record<string, unknown>): Observable<ListResult<Expense>> {
+    if (this.useDesktopLocal() && this.desktopAdapter.preferLocalReads()) {
+      return from(
+        this.desktopAdapter.listExpenses({
+          limit: params?.['limit'] ? Number(params['limit']) : 100,
+        }),
+      ).pipe(
+        map((result) => {
+          const items = (result.data?.items || []) as Expense[];
+          return {
+            items,
+            pagination: { page: 1, limit: items.length, total: items.length, totalPages: 1 },
+          } as ListResult<Expense>;
+        }),
+      );
+    }
     return this.get<PaginatedResponse<Expense>>(CONFIG.expenses, params).pipe(
       map((response) => this.unwrapData(response))
     );
