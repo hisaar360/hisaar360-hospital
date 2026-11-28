@@ -9,6 +9,7 @@ import {
   sanitizePermissions,
 } from '../../modules/auth/access-control';
 import { PackageReminderService } from './package-reminder.service';
+import { getHisaarDesktop, isHisaarDesktop } from '../desktop/desktop-bridge';
 
 type AuthPayload = {
   token?: string;
@@ -188,6 +189,16 @@ export class AuthService {
       return;
     }
     this.hostedLoginRedirectInFlight = true;
+    // Desktop: never bounce to production www — return to the local SSO portal.
+    if (isHisaarDesktop()) {
+      const desktop = getHisaarDesktop();
+      if (desktop?.returnToPortal) {
+        void desktop.returnToPortal();
+        return;
+      }
+      window.location.replace('hisaar-app://sso/#/login');
+      return;
+    }
     // Session timeout / auth failure always goes to Central Auth portal —
     // never the hospital SPA login form.
     window.location.replace(this.resolveAuthPortalLoginUrl());

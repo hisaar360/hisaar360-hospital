@@ -1,0 +1,91 @@
+/**
+ * Thin bridge to Electron preload (window.hisaarDesktop).
+ * Safe in browser builds — all calls no-op when absent.
+ */
+
+export interface HisaarDesktopApi {
+  isDesktop: true;
+  invoke: (payload: {
+    productCode: string;
+    operation: string;
+    payload?: unknown;
+  }) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+  getEndpoints?: () => Promise<{
+    mode?: string;
+    centralAuth?: string;
+    products?: Record<string, string>;
+  }>;
+  endpoints?: {
+    mode?: string;
+    centralAuth?: string;
+    products?: Record<string, string>;
+  };
+  getStatus?: () => Promise<unknown>;
+  syncNow?: () => Promise<unknown>;
+  returnToPortal?: () => Promise<unknown>;
+  getSession?: () => Promise<unknown>;
+}
+
+declare global {
+  interface Window {
+    hisaarDesktop?: HisaarDesktopApi;
+  }
+}
+
+export function isHisaarDesktop(): boolean {
+  return typeof window !== 'undefined' && window.hisaarDesktop?.isDesktop === true;
+}
+
+export function getHisaarDesktop(): HisaarDesktopApi | null {
+  return isHisaarDesktop() ? window.hisaarDesktop || null : null;
+}
+
+function cacheApiBase(api: string): string {
+  const normalized = String(api || '').replace(/\/$/, '');
+  (globalThis as { __hisaarDesktopHmsApiBase?: string }).__hisaarDesktopHmsApiBase =
+    normalized;
+  return normalized;
+}
+
+/** Prefer desktop-configured HMS API so IT builds never hit production. */
+export async function warmDesktopHmsApiBase(): Promise<string | null> {
+  const desktop = getHisaarDesktop();
+  if (!desktop) return null;
+  try {
+    const sync = desktop.endpoints;
+    const syncApi =
+      sync?.products?.['HMS'] ||
+      sync?.products?.['hms'] ||
+      sync?.products?.['HOSPITAL'] ||
+      sync?.products?.['MOOLI'] ||
+      '';
+    if (syncApi) return cacheApiBase(syncApi);
+
+    if (!desktop.getEndpoints) return null;
+    const endpoints = await desktop.getEndpoints();
+    const api =
+      endpoints?.products?.['HMS'] ||
+      endpoints?.products?.['hms'] ||
+      endpoints?.products?.['HOSPITAL'] ||
+      endpoints?.products?.['MOOLI'] ||
+      '';
+    if (api) return cacheApiBase(api);
+  } catch {
+    // keep baked environment
+  }
+  return null;
+}
+
+export function resolveHmsApiBaseUrl(fallback: string): string {
+  const cached = (globalThis as { __hisaarDesktopHmsApiBase?: string }).__hisaarDesktopHmsApiBase;
+  if (cached) return cached;
+  const sync = getHisaarDesktop()?.endpoints;
+  const syncApi =
+    sync?.products?.['HMS'] ||
+    sync?.products?.['hms'] ||
+    sync?.products?.['HOSPITAL'] ||
+    sync?.products?.['MOOLI'] ||
+    '';
+  if (syncApi) return cacheApiBase(syncApi);
+  return String(fallback || '').replace(/\/$/, '');
+}
