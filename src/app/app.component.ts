@@ -21,6 +21,8 @@ import { AppDialogComponent } from './shared/components/app-dialog/app-dialog.co
 import { HmsDocumentPreviewComponent } from './shared/components/hms-document-preview/hms-document-preview.component';
 import { PyramidLoaderComponent } from './shared/components/pyramid-loader/pyramid-loader.component';
 import { LoadingService } from './core/services/loading.service';
+import { AuthService } from './core/services/auth.service';
+import { PharmacyOfflineCatalogService } from './core/services/pharmacy-offline-catalog.service';
 
 @Component({
   selector: 'app-root',
@@ -38,6 +40,8 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
   private titleService = inject(Title);
   private loadingService = inject(LoadingService);
   private zone = inject(NgZone);
+  private auth = inject(AuthService);
+  private pharmacyCatalog = inject(PharmacyOfflineCatalogService);
 
   ngOnInit(): void {
     document.body.classList.remove('catalog-modal-open', 'offcanvas-active', 'overflow-hidden');
@@ -46,6 +50,12 @@ export class AppComponent implements OnInit, AfterViewInit, OnDestroy {
 
     sessionStorage.setItem('Sidebar', 'light_active');
     sessionStorage.setItem('GradientColor', 'gradient');
+
+    // Warm pharmacy stock cache on every boot while online so Offline cashier has SKUs.
+    if (this.auth.isAuthenticated()) {
+      const user = this.auth.getCurrentUser();
+      this.pharmacyCatalog.warmAfterLogin(user?.storeId || user?.defaultStoreId || null);
+    }
 
     this.router.events
       .pipe(filter((event): event is NavigationStart => event instanceof NavigationStart))

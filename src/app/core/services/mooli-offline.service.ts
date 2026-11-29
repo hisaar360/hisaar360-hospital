@@ -9,6 +9,7 @@ import {
   Patient,
   Prescription,
 } from '../../shared/models/hospital.model';
+import { isDesktopApiUnreachable, isHisaarDesktop } from '../desktop/desktop-bridge';
 import { BackendService } from './backend.service';
 
 export type MooliOfflineEntity =
@@ -49,9 +50,7 @@ export class MooliOfflineService {
   private static readonly KV_STORE = 'kv';
   private static readonly OUTBOX_STORE = 'outbox';
 
-  private readonly onlineSignal = signal(
-    typeof navigator === 'undefined' ? true : navigator.onLine,
-  );
+  private readonly onlineSignal = signal(this.readOnline());
   private readonly syncingSignal = signal(false);
   private readonly pendingCountSignal = signal(0);
   private readonly failedCountSignal = signal(0);
@@ -86,12 +85,20 @@ export class MooliOfflineService {
   private readonly syncCompletedSubject = new Subject<MooliSyncResult>();
   readonly syncCompleted$ = this.syncCompletedSubject.asObservable();
 
+  /** On desktop, product API health beats Wi‑Fi alone. */
+  private readOnline(): boolean {
+    if (typeof navigator === 'undefined') return true;
+    if (isHisaarDesktop() && isDesktopApiUnreachable('HMS')) return false;
+    return navigator.onLine;
+  }
+
   constructor(private backend: BackendService) {
     this.dbPromise = this.openDatabase();
 
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.handleOnline);
       window.addEventListener('offline', this.handleOffline);
+      window.setInterval(() => this.onlineSignal.set(this.readOnline()), 15000);
     }
 
     void this.refreshCounts();
@@ -282,12 +289,14 @@ export class MooliOfflineService {
   }
 
   private readonly handleOnline = (): void => {
-    this.onlineSignal.set(true);
-    void this.syncQueuedWork();
+    this.onlineSignal.set(this.readOnline());
+    if (this.online()) {
+      void this.syncQueuedWork();
+    }
   };
 
   private readonly handleOffline = (): void => {
-    this.onlineSignal.set(false);
+    this.onlineSignal.set(this.readOnline());
   };
 
   private async syncEntry(entry: MooliQueuedWork): Promise<void> {

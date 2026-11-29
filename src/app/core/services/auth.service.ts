@@ -1,4 +1,4 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { Injectable, Injector, computed, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Router } from '@angular/router';
 import { Observable, finalize, map, of, shareReplay, tap, throwError } from 'rxjs';
@@ -9,6 +9,7 @@ import {
   sanitizePermissions,
 } from '../../modules/auth/access-control';
 import { PackageReminderService } from './package-reminder.service';
+import { PharmacyOfflineCatalogService } from './pharmacy-offline-catalog.service';
 import { getHisaarDesktop, isHisaarDesktop } from '../desktop/desktop-bridge';
 
 type AuthPayload = {
@@ -29,6 +30,7 @@ type ApiEnvelope<T> = {
 export class AuthService {
   private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
+  private readonly injector = inject(Injector);
   private readonly packageReminders = inject(PackageReminderService);
 
   private readonly userSignal = signal<any | null>(this.loadStoredUser());
@@ -65,6 +67,7 @@ export class AuthService {
         tap((response) => {
           this.persistAuthResponse(response?.data);
           const user = this.getCurrentUser();
+          this.warmPharmacyOfflineCatalog(user);
           void this.router.navigateByUrl(this.defaultAppRoute(user));
         })
       );
@@ -80,6 +83,7 @@ export class AuthService {
         tap((response) => {
           this.persistAuthResponse(response?.data);
           const user = this.getCurrentUser();
+          this.warmPharmacyOfflineCatalog(user);
           const route = this.defaultAppRoute(user);
           // Full page load so menus/permissions boot only from the new session.
           this.navigateAsFreshSession(route);
@@ -441,6 +445,17 @@ export class AuthService {
     this.saveToken(data.token);
     this.saveRefreshToken(data.refreshToken);
     this.setCurrentUser(data.user || data);
+  }
+
+  /** Prefetch pharmacy store catalog into IndexedDB while online (offline sales). */
+  private warmPharmacyOfflineCatalog(user: any | null): void {
+    try {
+      this.injector
+        .get(PharmacyOfflineCatalogService)
+        .warmAfterLogin(user?.storeId || user?.defaultStoreId || null);
+    } catch {
+      // Catalog warm is best-effort; never block login.
+    }
   }
 
   private normalizeUser(user: any | null): any | null {

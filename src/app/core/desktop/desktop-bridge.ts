@@ -47,6 +47,12 @@ export function isDesktopCloudOnline(productCode = 'HMS'): boolean {
   return getDesktopConnectivity(productCode) === 'online';
 }
 
+/** True only when ConnectivityMonitor confirmed the product API is down. */
+export function isDesktopApiUnreachable(productCode = 'HMS'): boolean {
+  const state = getDesktopConnectivity(productCode);
+  return state === 'offline' || state === 'server_unreachable' || state === 'dns_failure';
+}
+
 declare global {
   interface Window {
     hisaarDesktop?: HisaarDesktopApi;

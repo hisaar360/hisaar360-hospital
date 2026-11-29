@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
 import {
   getHisaarDesktop,
-  isDesktopCloudOnline,
+  isDesktopApiUnreachable,
   isHisaarDesktop,
 } from './desktop-bridge';
 
@@ -33,7 +33,39 @@ export class DesktopDataAdapter {
 
   preferLocalReads(): boolean {
     if (!this.isAvailable()) return false;
-    return !isDesktopCloudOnline();
+    return isDesktopApiUnreachable();
+  }
+
+  /** SQLite products_catalog — durable offline pharmacy/POS catalog. */
+  async listProducts(): Promise<
+    DataAdapterResult<{
+      items: Array<{
+        local_id?: string;
+        server_id?: string;
+        sku?: string | null;
+        name?: string;
+        price_minor?: number;
+        stock_qty_milli?: number;
+        barcode?: string | null;
+        payload_json?: string | null;
+      }>;
+    }>
+  > {
+    const result = await this.invokeRead<
+      Array<{
+        local_id?: string;
+        server_id?: string;
+        sku?: string | null;
+        name?: string;
+        price_minor?: number;
+        stock_qty_milli?: number;
+        barcode?: string | null;
+        payload_json?: string | null;
+      }>
+    >('catalog.listProducts', {}, 'DESKTOP_CATALOG_LIST_FAILED');
+    if (!result.ok) return result as DataAdapterResult<never>;
+    const items = Array.isArray(result.data) ? result.data : [];
+    return { ok: true, data: { items }, meta: { localOnly: true } };
   }
 
   async createPatient(
