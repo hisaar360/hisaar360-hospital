@@ -131,12 +131,21 @@ export class LoginComponent implements OnInit, OnDestroy {
         this.toaster.success(this.welcomeMessage());
       },
       error: (err) => {
-        this.ssoLoading = false;
-        this.hasStartedSsoLogin = false;
-        this.toaster.error(err?.error?.message || 'SSO login failed');
-        console.error('SSO login failed:', err);
-        this.authService.redirectToHostedLogin();
-      },
+          this.ssoLoading = false;
+          this.hasStartedSsoLogin = false;
+          const apiMessage = String(err?.error?.message || err?.message || '').trim();
+          const status = Number(err?.status || 0);
+          const message =
+            !status || status === 0
+              ? 'Hospital API unreachable from this device (network/TLS). Central Auth may still be online — check hospital.hisaar360.com/api.'
+              : apiMessage || `SSO login failed (${status})`;
+          this.toaster.error(message);
+          console.error('SSO login failed:', err);
+          // Stay on the SSO screen for transport failures so the real cause is visible.
+          if (status && status !== 0) {
+            this.authService.redirectToHostedLogin();
+          }
+        },
     });
   }
 

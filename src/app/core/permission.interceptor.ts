@@ -3,9 +3,20 @@ import { of, throwError } from 'rxjs';
 
 import { CONFIG } from '../../../config';
 import { emptyApiData, resolveApiAccess } from './api-access';
+import { resolveHmsApiBaseUrl } from './desktop/desktop-bridge';
+
+const isHospitalApiRequest = (url: string): boolean => {
+  const baked = String(CONFIG.baseUrl || '').replace(/\/$/, '');
+  const desktop = resolveHmsApiBaseUrl('').replace(/\/$/, '');
+  return (
+    (!!baked && url.startsWith(baked)) ||
+    (!!desktop && url.startsWith(desktop)) ||
+    /\/api\/v1(\/|$)/.test(url)
+  );
+};
 
 export const permissionInterceptor: HttpInterceptorFn = (req, next) => {
-  if (!req.url.startsWith(CONFIG.baseUrl)) {
+  if (!isHospitalApiRequest(req.url)) {
     return next(req);
   }
 

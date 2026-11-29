@@ -3,15 +3,16 @@ import { inject } from '@angular/core';
 import { catchError, switchMap, throwError } from 'rxjs';
 
 import { CONFIG } from '../../../config';
+import { resolveHmsApiBaseUrl } from './desktop/desktop-bridge';
 import { AuthService } from './services/auth.service';
 
 const ALREADY_RETRIED = new HttpContextToken<boolean>(() => false);
 
-const AUTH_ENDPOINTS = [
-  CONFIG.auth.login,
-  CONFIG.auth.ssoLogin,
-  CONFIG.auth.refresh,
-  CONFIG.auth.logout,
+const AUTH_PATHS = [
+  '/auth/login',
+  '/auth/sso-login',
+  '/auth/refresh',
+  '/auth/logout',
 ];
 
 /** Password form validation codes — never trigger refresh/logout. */
@@ -36,8 +37,18 @@ const ACCESS_CHANGED_CODES = new Set([
   'TOKEN_VERSION_INVALID',
 ]);
 
+const isHospitalApiRequest = (url: string): boolean => {
+  const baked = String(CONFIG.baseUrl || '').replace(/\/$/, '');
+  const desktop = resolveHmsApiBaseUrl('').replace(/\/$/, '');
+  return (
+    (!!baked && url.startsWith(baked)) ||
+    (!!desktop && url.startsWith(desktop)) ||
+    /\/api\/v1(\/|$)/.test(url)
+  );
+};
+
 const isAuthEndpoint = (url: string): boolean =>
-  AUTH_ENDPOINTS.some((endpoint) => url.startsWith(endpoint));
+  AUTH_PATHS.some((endpoint) => url.includes(endpoint));
 
 const extractErrorCode = (error: HttpErrorResponse): string =>
   String(error?.error?.code || error?.error?.errorCode || error?.error?.error || '')
@@ -46,7 +57,7 @@ const extractErrorCode = (error: HttpErrorResponse): string =>
 
 export const errorInterceptor: HttpInterceptorFn = (req, next) => {
   const authService = inject(AuthService);
-  const isApiRequest = req.url.startsWith(CONFIG.baseUrl);
+  const isApiRequest = isHospitalApiRequest(req.url);
 
   return next(req).pipe(
     catchError((error: HttpErrorResponse) => {

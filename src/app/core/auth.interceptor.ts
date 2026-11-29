@@ -1,21 +1,32 @@
 import { HttpInterceptorFn } from '@angular/common/http';
 
 import { CONFIG } from '../../../config';
+import { resolveHmsApiBaseUrl } from './desktop/desktop-bridge';
 
 const AUTH_ENDPOINTS_WITHOUT_BEARER = [
-  CONFIG.auth.login,
-  CONFIG.auth.ssoLogin,
-  CONFIG.auth.refresh,
-  CONFIG.auth.forgotPassword,
-  CONFIG.auth.resetPassword,
+  '/auth/login',
+  '/auth/sso-login',
+  '/auth/refresh',
+  '/auth/forgot-password',
+  '/auth/reset-password',
 ];
 
+const isHospitalApiRequest = (url: string): boolean => {
+  const baked = String(CONFIG.baseUrl || '').replace(/\/$/, '');
+  const desktop = resolveHmsApiBaseUrl('').replace(/\/$/, '');
+  return (
+    (!!baked && url.startsWith(baked)) ||
+    (!!desktop && url.startsWith(desktop)) ||
+    /\/api\/v1(\/|$)/.test(url)
+  );
+};
+
 const shouldSkipBearer = (url: string): boolean =>
-  AUTH_ENDPOINTS_WITHOUT_BEARER.some((endpoint) => url.startsWith(endpoint));
+  AUTH_ENDPOINTS_WITHOUT_BEARER.some((endpoint) => url.includes(endpoint));
 
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
   const token = localStorage.getItem(CONFIG.storage.token);
-  const isApiRequest = req.url.startsWith(CONFIG.baseUrl);
+  const isApiRequest = isHospitalApiRequest(req.url);
 
   if (!isApiRequest) {
     return next(req);
