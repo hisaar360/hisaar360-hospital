@@ -2870,48 +2870,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    // Cold cache: open batch shell immediately when online, fill lots when API returns.
+    // Cold cache: put the medicine on the bill immediately and load its batches
+    // in the background, so adding a medicine never waits on the network.
     if (this.offline.online()) {
-      this.batchPickerProduct = product;
-      this.batchPickerLots = [];
-      this.batchPickerDefaultPrice = this.productPrice(product);
-      this.batchPickerOpen = true;
-      this.batchPickerLoading = true;
-      try {
-        const result = await firstValueFrom(
-          this.backend.getProductStockOptions(product._id, { storeId }),
-        );
-        const lots = result.lots || [];
-        await this.writeStockOptionsCache(storeId, product._id, lots);
-        if (
-          this.batchPickerOpen &&
-          this.batchPickerProduct?._id === product._id
-        ) {
-          const namedLots = this.filterNamedAvailableLots(lots, product._id);
-          const needsPicker =
-            namedLots.length >= 2 ||
-            namedLots.some((lot) => this.lotIsNearOrExpired(lot));
-          if (needsPicker) {
-            this.batchPickerLots = namedLots;
-          } else {
-            this.closeBatchPicker();
-            this.applyLotsToBillOrPicker(product, lots, availableQty);
-          }
-        }
-      } catch {
-        if (
-          this.batchPickerOpen &&
-          this.batchPickerProduct?._id === product._id
-        ) {
-          this.closeBatchPicker();
-          this.pushOrBumpBillLine(product, {
-            unitPrice: this.productPrice(product),
-            availableQty,
-          });
-        }
-      } finally {
-        this.batchPickerLoading = false;
-      }
+      this.pushOrBumpBillLine(product, {
+        unitPrice: this.productPrice(product),
+        availableQty,
+      });
+      void this.refreshStockOptionsInBackground(product, storeId, true);
       return;
     }
 
@@ -4398,7 +4364,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     `;
   }
 
-  async syncOfflineWork(showToast = true): Promise<void> {
+  async syncOfflineWork(
+    showToast = true,
+    options?: { includeFailed?: boolean; refreshStock?: boolean },
+  ): Promise<void> {
     if (!this.offline.online()) {
       if (showToast) {
         this.toastr.info('POS sales will sync when internet is back.');
@@ -4406,11 +4375,15 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    const result = await this.offline.syncQueuedWork();
+    const result = await this.offline.syncQueuedWork({
+      includeFailed: options?.includeFailed ?? true,
+    });
     await this.refreshPendingStockDeltas();
-    // Online: loadProducts refreshes + persists. Offline: snapshot stays in IndexedDB.
-    this.refreshLocalStockAfterTransaction();
-    this.refreshRegisterState();
+    // Reload the catalog only when a sale reached the server or the cashier asked.
+    if (result.syncedCount > 0 || options?.refreshStock || showToast) {
+      this.refreshLocalStockAfterTransaction();
+      this.refreshRegisterState();
+    }
     if (result.syncedCount > 0) {
       this.loadRecentSales();
       if (showToast) {
@@ -4418,8 +4391,9 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       }
     } else if (result.failedCount > 0) {
       if (showToast) {
+        const reason = result.errors?.find((message) => Boolean(message));
         this.toastr.error(
-          `${result.failedCount} queued sale/return(s) failed to sync. Check stock and tap Sync to retry.`,
+          `${result.failedCount} queued sale/return(s) failed to sync.${reason ? ` ${reason}` : ' Check stock and tap Sync to retry.'}`,
         );
       }
     } else if (showToast) {
@@ -4528,7 +4502,36 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       dispenseSlipBase?: ReceiptPreviewData | null;
     },
   ): Promise<void> {
-    await this.queueOfflineSale(payload);
+    const queued = await this.queueOfflineSale(payload);
+
+    let printedInvoiceNo = queued.invoiceNo;
+    if (this.offline.online()) {
+      const sync = await this.syncQueuedSaleForPrint(queued.localId);
+      if (sync.invoiceNo) {
+        printedInvoiceNo = sync.invoiceNo;
+      }
+      if (sync.error) {
+        this.toastr.error(`Sale saved on this counter, but sync failed: ${sync.error}`);
+      }
+    }
+
+    queued.receipt.reference = printedInvoiceNo;
+    if (printedInvoiceNo !== queued.invoiceNo) {
+      queued.receipt.note = this.prescription
+        ? `Prescription ${this.prescription._id}.`
+        : '';
+      this.recentSales = this.recentSales.map((sale) =>
+        sale._id === queued.localId ? { ...sale, invoiceNo: printedInvoiceNo } : sale,
+      );
+    }
+    this.saleInvoiceNo = printedInvoiceNo;
+    this.openReceiptPrintWindow(queued.receipt);
+    this.showPosMessage(
+      this.offline.online()
+        ? `Sale saved: ${printedInvoiceNo}${printedInvoiceNo === queued.invoiceNo ? ' (sync pending)' : ''}`
+        : `Sale saved offline: ${printedInvoiceNo}`,
+      'success',
+    );
 
     const printFollowUpSlip = (feePaidAmount: number | null) => {
       if (!options?.dispenseSlipBase && !(feePaidAmount && feePaidAmount > 0)) {
@@ -4557,11 +4560,31 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     if (this.offline.online()) {
-      void this.syncOfflineWork(false);
+      void this.syncOfflineWork(false, { includeFailed: false });
     }
   }
 
-  private async queueOfflineSale(payload: CreateSalePayload): Promise<void> {
+  private async syncQueuedSaleForPrint(localId: string) {
+    const timeout = new Promise<{
+      synced: boolean;
+      invoiceNo: string | null;
+      error: string | null;
+    }>((resolve) => {
+      window.setTimeout(
+        () => resolve({ synced: false, invoiceNo: null, error: null }),
+        6000,
+      );
+    });
+    try {
+      return await Promise.race([this.offline.syncQueuedSale(localId), timeout]);
+    } catch {
+      return { synced: false, invoiceNo: null, error: null };
+    }
+  }
+
+  private async queueOfflineSale(
+    payload: CreateSalePayload,
+  ): Promise<{ localId: string; invoiceNo: string; receipt: ReceiptPreviewData }> {
     // Do not set saleSaving — next bill must not wait on sync/enqueue.
     const localId = this.offline.buildLocalId('sale');
     const clientSaleId = payload.clientSaleId || this.offline.buildClientId();
@@ -4587,7 +4610,6 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.recentSales = this.mergeSales([sale, ...this.recentSales]);
     this.saleInvoiceNo = invoiceNo;
-    this.openReceiptPrintWindow(receipt);
     this.billLines = [];
     this.unavailableMedicines = [];
     this.productSearch = '';
@@ -4599,12 +4621,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     // Stock = catalog cache − pending outbox; keep IndexedDB warm for offline reopen.
     await this.refreshPendingStockDeltas();
     await this.persistProductsCache();
-    this.showPosMessage(
-      this.offline.online()
-        ? `Sale saved: ${invoiceNo} (syncing…)`
-        : `Sale saved offline: ${invoiceNo}`,
-      'success',
-    );
+    return { localId, invoiceNo, receipt };
   }
 
   /** Void an unsynced local OFF bill (not a server sales return). */
@@ -5335,13 +5352,19 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.stockRefreshTimer) {
       clearInterval(this.stockRefreshTimer);
     }
+    let pollCount = 0;
     this.stockRefreshTimer = setInterval(() => {
       if (!this.offline.online() || this.offline.syncing()) {
         return;
       }
+      pollCount += 1;
       this.refreshLocalStockAfterTransaction();
       void this.refreshPendingStockDeltas();
-      void this.syncOfflineWork(false);
+      // Failed items are retried by the Sync button, and automatically about every 5 minutes.
+      void this.syncOfflineWork(false, {
+        includeFailed: pollCount % 7 === 0,
+        refreshStock: false,
+      });
     }, 45000);
   }
 

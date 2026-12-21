@@ -5,6 +5,7 @@ import { ApiResponse } from '../../shared/models/api-response.model';
 import {
   Appointment,
   CreateSalePayload,
+  Sale as CreateSaleResponseSale,
   CreateSalesReturnPayload,
   Patient,
   Prescription,
@@ -39,6 +40,14 @@ export interface MooliQueuedWork<TPayload = Record<string, unknown>> {
 export interface MooliSyncResult {
   syncedCount: number;
   failedCount: number;
+  errors?: string[];
+}
+
+export interface MooliSaleSyncResult {
+  synced: boolean;
+  invoiceNo: string | null;
+  error: string | null;
+  localOnly?: boolean;
 }
 
 interface MooliOfflineDatabase extends IDBDatabase {}
@@ -84,6 +93,30 @@ export class MooliOfflineService {
 
   private readonly syncCompletedSubject = new Subject<MooliSyncResult>();
   readonly syncCompleted$ = this.syncCompletedSubject.asObservable();
+
+  /** Serializes sync runs so one sale is never submitted twice at the same time. */
+  private syncChain: Promise<unknown> = Promise.resolve();
+  private retrySequence = 0;
+  private readonly activeEntries = new Map<string, Promise<void>>();
+
+  private runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.syncChain.then(task, task);
+    this.syncChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** Fresh key per retry so an earlier failed or unfinished request cannot be replayed. */
+  private retryIdempotencyKey(entry: MooliQueuedWork): string {
+    const base = entry.idempotencyKey || entry.id;
+    if (entry.status !== 'failed') {
+      return base;
+    }
+    this.retrySequence += 1;
+    return `${base}:retry:${Date.now()}:${this.retrySequence}`;
+  }
 
   /** On desktop, product API health beats Wi‑Fi alone. */
   private readOnline(): boolean {
@@ -244,46 +277,158 @@ export class MooliOfflineService {
     return this.readCachedValue<string | null>(this.idMapKey(localId), null);
   }
 
-  async syncQueuedWork(): Promise<MooliSyncResult> {
-    if (!this.online() || this.syncing()) {
+  async syncQueuedWork(options?: { includeFailed?: boolean }): Promise<MooliSyncResult> {
+    return this.runExclusive(() => this.syncQueuedWorkNow(options));
+  }
+
+  /**
+   * Push one queued sale immediately, without waiting behind older failed items.
+   * Used by online checkout so the receipt can print the server invoice number.
+   */
+  async syncQueuedSale(id: string): Promise<MooliSaleSyncResult> {
+    const entries = await this.getQueuedWork('sale');
+    const entry = entries.find((item) => item.id === id || item.localId === id);
+    if (!entry) {
+      const invoiceNo = await this.readCachedValue<string | null>(this.invoiceMapKey(id), null);
+      return { synced: Boolean(invoiceNo), invoiceNo, error: null };
+    }
+
+    const active = this.activeEntries.get(entry.id);
+    if (active) {
+      await active.catch(() => undefined);
+      const invoiceNo = await this.readCachedValue<string | null>(this.invoiceMapKey(id), null);
+      const remaining = (await this.getQueuedWork('sale')).find((item) => item.id === entry.id);
+      return {
+        synced: !remaining && Boolean(invoiceNo),
+        invoiceNo,
+        error: remaining?.error || null,
+      };
+    }
+
+    if (!this.online()) {
+      return { synced: false, invoiceNo: null, error: null };
+    }
+
+    let outcome: MooliSaleSyncResult = { synced: false, invoiceNo: null, error: null };
+    const task = (async () => {
+      try {
+        await this.updateQueuedWork(entry.id, { status: 'syncing', error: undefined });
+        const result = await this.syncSaleEntry(entry);
+        if (result.localOnly) {
+          // Desktop app accepted the sale into its own local outbox.
+          await this.removeQueuedWork(entry.id);
+          outcome = { synced: false, invoiceNo: null, error: null, localOnly: true };
+          return;
+        }
+        await this.removeQueuedWork(entry.id);
+        outcome = { synced: true, invoiceNo: result.invoiceNo, error: null };
+      } catch (error) {
+        const message = this.errorMessage(error);
+        const networkFailure = this.isNetworkFailure(error);
+        await this.updateQueuedWork(entry.id, {
+          status: networkFailure || !this.online() ? 'queued' : 'failed',
+          error: networkFailure ? undefined : message,
+        });
+        outcome = { synced: false, invoiceNo: null, error: networkFailure ? null : message };
+      } finally {
+        await this.refreshCounts();
+      }
+    })();
+
+    this.activeEntries.set(entry.id, task);
+    try {
+      await task;
+    } finally {
+      this.activeEntries.delete(entry.id);
+    }
+    return outcome;
+  }
+
+  private async syncQueuedWorkNow(options?: { includeFailed?: boolean }): Promise<MooliSyncResult> {
+    if (!this.online()) {
       return { syncedCount: 0, failedCount: 0 };
     }
 
-    const entries = this.sortForSync(await this.getQueuedWork());
+    const includeFailed = options?.includeFailed !== false;
+    const entries = this.sortForSync(await this.getQueuedWork()).filter(
+      (entry) => includeFailed || entry.status !== 'failed',
+    );
     if (!entries.length) {
       await this.refreshCounts();
-      this.syncCompletedSubject.next({ syncedCount: 0, failedCount: 0 });
-      return { syncedCount: 0, failedCount: 0 };
+      const empty = { syncedCount: 0, failedCount: 0, errors: [] };
+      this.syncCompletedSubject.next(empty);
+      return empty;
     }
 
     this.syncingSignal.set(true);
     let syncedCount = 0;
     let failedCount = 0;
+    const errors: string[] = [];
 
-    for (const entry of entries) {
-      await this.updateQueuedWork(entry.id, { status: 'syncing', error: undefined });
+    for (const original of entries) {
+      const current = (await this.getQueuedWork()).find((item) => item.id === original.id);
+      if (!current) {
+        continue;
+      }
+      const entry = current;
+      const active = this.activeEntries.get(entry.id);
+      if (active) {
+        await active.catch(() => undefined);
+        continue;
+      }
+      let stopAfterOffline = false;
+      const task = (async () => {
+        await this.updateQueuedWork(entry.id, { status: 'syncing', error: undefined });
+        try {
+          if (entry.entity === 'sale') {
+            const result = await this.syncSaleEntry(entry);
+            if (result.localOnly) {
+              // Desktop app accepted the sale into its own local outbox.
+              await this.removeQueuedWork(entry.id);
+              syncedCount += 1;
+              return;
+            }
+          } else {
+            await this.syncEntry(entry);
+          }
+          await this.removeQueuedWork(entry.id);
+          syncedCount += 1;
+        } catch (error) {
+          if (!this.online() || this.isNetworkFailure(error)) {
+            await this.updateQueuedWork(entry.id, { status: 'queued', error: undefined });
+            if (!this.online()) {
+              stopAfterOffline = true;
+              return;
+            }
+            failedCount += 1;
+            errors.push(this.errorMessage(error));
+            return;
+          }
 
-      try {
-        await this.syncEntry(entry);
-        await this.removeQueuedWork(entry.id);
-        syncedCount += 1;
-      } catch (error) {
-        if (!this.online()) {
-          await this.updateQueuedWork(entry.id, { status: 'queued', error: undefined });
-          break;
+          failedCount += 1;
+          const message = this.errorMessage(error);
+          errors.push(message);
+          await this.updateQueuedWork(entry.id, {
+            status: 'failed',
+            error: message,
+          });
         }
+      })();
 
-        failedCount += 1;
-        await this.updateQueuedWork(entry.id, {
-          status: 'failed',
-          error: this.errorMessage(error),
-        });
+      this.activeEntries.set(entry.id, task);
+      try {
+        await task;
+      } finally {
+        this.activeEntries.delete(entry.id);
+      }
+      if (stopAfterOffline) {
+        break;
       }
     }
 
     this.syncingSignal.set(false);
     await this.refreshCounts();
-    const result = { syncedCount, failedCount };
+    const result = { syncedCount, failedCount, errors };
     this.syncCompletedSubject.next(result);
     return result;
   }
@@ -325,23 +470,69 @@ export class MooliOfflineService {
     }
   }
 
-  private async syncSaleEntry(entry: MooliQueuedWork): Promise<void> {
+  private async syncSaleEntry(
+    entry: MooliQueuedWork,
+  ): Promise<{ invoiceNo: string | null; localOnly: boolean }> {
     const payload = { ...(entry.payload as unknown as CreateSalePayload) };
     if (!payload.clientSaleId) {
       payload.clientSaleId = entry.localId || entry.id;
     }
+
+    payload.patientId = await this.resolveOptionalLocalId(payload.patientId);
+    payload.prescriptionId = await this.resolveOptionalLocalId(payload.prescriptionId);
+    payload.customerId = await this.resolveOptionalLocalId(payload.customerId);
+    payload.attributedDoctorId = await this.resolveOptionalLocalId(payload.attributedDoctorId);
+    if (payload.encounterId) {
+      payload.encounterId =
+        payload.settlementMode === 'ENCOUNTER'
+          ? await this.resolveRequiredId(String(payload.encounterId))
+          : await this.resolveOptionalLocalId(payload.encounterId);
+    }
+
     const response = await firstValueFrom(
       this.backend.createSale(payload, {
-        idempotencyKey: entry.idempotencyKey || entry.id,
+        idempotencyKey: this.retryIdempotencyKey(entry),
       }),
     );
-    const sale = response?.data?.sale;
-    if (entry.localId && sale?._id) {
+    const sale = response?.data?.sale as
+      | (CreateSaleResponseSale & { localOnly?: boolean; syncState?: string })
+      | undefined;
+    const localOnly = Boolean(sale?.localOnly || sale?.syncState === 'pending');
+    const invoiceNo = sale?.invoiceNo || null;
+    if (!localOnly && entry.localId && sale?._id) {
       await this.cacheValue(this.idMapKey(entry.localId), sale._id);
-      if (sale.invoiceNo) {
-        await this.cacheValue(`invoice-map:${this.scopeKey()}:${entry.localId}`, sale.invoiceNo);
+      if (invoiceNo) {
+        await this.cacheValue(this.invoiceMapKey(entry.localId), invoiceNo);
+        await this.cacheValue(this.invoiceMapKey(entry.id), invoiceNo);
       }
     }
+    return { invoiceNo, localOnly };
+  }
+
+  /**
+   * Offline-created patients/prescriptions use local ids. Replace them with the
+   * server id once that record has synced. If it has not synced, drop the
+   * optional link so the sale itself can still be saved on the server.
+   */
+  private async resolveOptionalLocalId(id?: string | null): Promise<string | undefined> {
+    const value = String(id || '').trim();
+    if (!value) {
+      return undefined;
+    }
+    if (!value.startsWith('local-')) {
+      return value;
+    }
+    const mapped = await this.readCachedValue<string | null>(this.idMapKey(value), null);
+    return mapped || undefined;
+  }
+
+  private invoiceMapKey(localId: string): string {
+    return `invoice-map:${this.scopeKey()}:${localId}`;
+  }
+
+  private isNetworkFailure(error: unknown): boolean {
+    const status = Number((error as { status?: number } | null)?.status ?? -1);
+    return status === 0 || status === 502 || status === 503 || status === 504;
   }
 
   private async syncSalesReturnEntry(entry: MooliQueuedWork): Promise<void> {
@@ -354,7 +545,7 @@ export class MooliOfflineService {
     }
     const salesReturn = await firstValueFrom(
       this.backend.createSalesReturn(payload, {
-        idempotencyKey: entry.idempotencyKey || entry.id,
+        idempotencyKey: this.retryIdempotencyKey(entry),
         skipLoader: true,
       }),
     );
