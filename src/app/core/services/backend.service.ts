@@ -1413,6 +1413,14 @@ export class BackendService {
     });
   }
 
+  getHealth(): Observable<unknown> {
+    return this.http
+      .get(`${CONFIG.baseUrl}/health`, {
+        headers: { 'X-Skip-Loader': '1' },
+      })
+      .pipe(map((response) => response));
+  }
+
   getSaleById(id: string): Observable<Sale> {
     return this.get<Sale>(`${CONFIG.sales}/${id}`).pipe(
       map((response) => this.unwrapData(response))

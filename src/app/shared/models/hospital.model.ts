@@ -1324,6 +1324,7 @@ export interface SalesReturn {
   customerId?: string | null;
   registerSessionId?: string | null;
   returnNo: string;
+  clientReturnId?: string | null;
   returnDate: string;
   items: ReturnItem[];
   issueItems?: ReturnItem[];

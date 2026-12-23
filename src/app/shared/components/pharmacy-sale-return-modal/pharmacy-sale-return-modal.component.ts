@@ -482,7 +482,8 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     if (this.isLocalSaleId(saleId)) {
       const stillQueued = await this.offline.isSaleStillQueued(saleId);
       const local =
-        (this.localQueuedSales || []).find((sale) => sale._id === saleId) || null;
+        (this.localQueuedSales || []).find((sale) => sale._id === saleId) ||
+        (await this.offline.readQueuedLocalSale(saleId));
       if (stillQueued && local) {
         const history = await this.returnHistoryForSale(saleId, local);
         this.selectedSaleUnsynced = true;

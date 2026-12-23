@@ -1,15 +1,25 @@
 import { Injectable, computed, signal } from '@angular/core';
-import { Subject, firstValueFrom } from 'rxjs';
+import { Subject, firstValueFrom, timeout } from 'rxjs';
 
 import { ApiResponse } from '../../shared/models/api-response.model';
 import {
   Appointment,
   CreateSalePayload,
+  Sale,
   Sale as CreateSaleResponseSale,
   CreateSalesReturnPayload,
   Patient,
   Prescription,
+  SalesReturn,
 } from '../../shared/models/hospital.model';
+import {
+  matchSaleLineIndex,
+  remainingQtyForSaleLines,
+} from '../../shared/utils/pharmacy-return-lines.util';
+import {
+  sanitizeSalePayload,
+  sanitizeSalesReturnPayload,
+} from '../../shared/utils/pos-sync-payload.util';
 import { isDesktopApiUnreachable, isHisaarDesktop } from '../desktop/desktop-bridge';
 import { BackendService } from './backend.service';
 
@@ -42,7 +52,11 @@ export interface MooliSyncResult {
   syncedCount: number;
   failedCount: number;
   errors?: string[];
+  unreachable?: boolean;
 }
+
+const SERVER_UNREACHABLE =
+  'Pharmacy server is unreachable. Queued bills stay on this counter.';
 
 export interface MooliSaleSyncResult {
   synced: boolean;
@@ -132,7 +146,13 @@ export class MooliOfflineService {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.handleOnline);
       window.addEventListener('offline', this.handleOffline);
-      window.setInterval(() => this.onlineSignal.set(this.readOnline()), 15000);
+      window.setInterval(() => {
+        if (!this.readOnline()) {
+          this.onlineSignal.set(false);
+          return;
+        }
+        void this.probeApiReachable();
+      }, 15000);
     }
 
     void this.refreshCounts();
@@ -336,6 +356,27 @@ export class MooliOfflineService {
     return this.readCachedValue<string | null>(this.idMapKey(localId), null);
   }
 
+  async probeApiReachable(): Promise<boolean> {
+    if (!this.readOnline()) {
+      this.onlineSignal.set(false);
+      return false;
+    }
+    try {
+      await firstValueFrom(this.backend.getHealth().pipe(timeout(4000)));
+      this.onlineSignal.set(true);
+      return true;
+    } catch (error) {
+      const status = Number((error as { status?: number } | null)?.status ?? 0);
+      // Any HTTP response means the pharmacy server answered.
+      if (status > 0 && status !== 502 && status !== 503 && status !== 504) {
+        this.onlineSignal.set(true);
+        return true;
+      }
+      this.onlineSignal.set(false);
+      return false;
+    }
+  }
+
   async syncQueuedWork(options?: { includeFailed?: boolean }): Promise<MooliSyncResult> {
     return this.runExclusive(() => this.syncQueuedWorkNow(options));
   }
@@ -364,8 +405,8 @@ export class MooliOfflineService {
       };
     }
 
-    if (!this.online()) {
-      return { synced: false, invoiceNo: null, error: null };
+    if (!(await this.probeApiReachable())) {
+      return { synced: false, invoiceNo: null, error: SERVER_UNREACHABLE };
     }
 
     let outcome: MooliSaleSyncResult = { synced: false, invoiceNo: null, error: null };
@@ -386,9 +427,13 @@ export class MooliOfflineService {
         const networkFailure = this.isNetworkFailure(error);
         await this.updateQueuedWork(entry.id, {
           status: networkFailure || !this.online() ? 'queued' : 'failed',
-          error: networkFailure ? undefined : message,
+          error: networkFailure ? SERVER_UNREACHABLE : message,
         });
-        outcome = { synced: false, invoiceNo: null, error: networkFailure ? null : message };
+        outcome = {
+          synced: false,
+          invoiceNo: null,
+          error: networkFailure ? SERVER_UNREACHABLE : message,
+        };
       } finally {
         await this.refreshCounts();
       }
@@ -404,8 +449,15 @@ export class MooliOfflineService {
   }
 
   private async syncQueuedWorkNow(options?: { includeFailed?: boolean }): Promise<MooliSyncResult> {
-    if (!this.online()) {
-      return { syncedCount: 0, failedCount: 0 };
+    if (!(await this.probeApiReachable())) {
+      const unreachable = {
+        syncedCount: 0,
+        failedCount: 0,
+        errors: [SERVER_UNREACHABLE],
+        unreachable: true,
+      };
+      this.syncCompletedSubject.next(unreachable);
+      return unreachable;
     }
 
     const includeFailed = options?.includeFailed !== false;
@@ -460,13 +512,12 @@ export class MooliOfflineService {
           }
 
           if (!this.online() || this.isNetworkFailure(error)) {
-            await this.updateQueuedWork(entry.id, { status: 'queued', error: undefined });
-            if (!this.online()) {
-              stopAfterOffline = true;
-              return;
-            }
-            failedCount += 1;
-            errors.push(message);
+            await this.updateQueuedWork(entry.id, {
+              status: 'queued',
+              error: SERVER_UNREACHABLE,
+            });
+            errors.push(SERVER_UNREACHABLE);
+            stopAfterOffline = true;
             return;
           }
 
@@ -492,20 +543,26 @@ export class MooliOfflineService {
 
     this.syncingSignal.set(false);
     await this.refreshCounts();
-    const result = { syncedCount, failedCount, errors };
+    const result = {
+      syncedCount,
+      failedCount,
+      errors,
+      unreachable: errors.includes(SERVER_UNREACHABLE) && failedCount === 0,
+    };
     this.syncCompletedSubject.next(result);
     return result;
   }
 
   private readonly handleOnline = (): void => {
-    this.onlineSignal.set(this.readOnline());
-    if (this.online()) {
-      void this.syncQueuedWork();
-    }
+    void this.probeApiReachable().then((reachable) => {
+      if (reachable) {
+        void this.syncQueuedWork();
+      }
+    });
   };
 
   private readonly handleOffline = (): void => {
-    this.onlineSignal.set(this.readOnline());
+    this.onlineSignal.set(false);
   };
 
   private async syncEntry(entry: MooliQueuedWork): Promise<void> {
@@ -587,9 +644,10 @@ export class MooliOfflineService {
           ? await this.resolveRequiredId(String(payload.encounterId))
           : await this.resolveOptionalLocalId(payload.encounterId);
     }
+    const sanitized = sanitizeSalePayload(payload);
 
     const response = await firstValueFrom(
-      this.backend.createSale(payload, {
+      this.backend.createSale(sanitized, {
         idempotencyKey: this.retryIdempotencyKey(entry),
       }),
     );
@@ -605,12 +663,12 @@ export class MooliOfflineService {
         await this.cacheValue(this.invoiceMapKey(entry.localId), invoiceNo);
         await this.cacheValue(this.invoiceMapKey(entry.id), invoiceNo);
       }
-      if (payload.counterBillNo) {
-        await this.cacheValue(this.counterBillMapKey(payload.counterBillNo), {
+      if (sanitized.counterBillNo) {
+        await this.cacheValue(this.counterBillMapKey(sanitized.counterBillNo), {
           localId: entry.localId,
           serverId: sale._id,
           invoiceNo,
-          counterBillNo: payload.counterBillNo,
+          counterBillNo: sanitized.counterBillNo,
         });
       }
     }
@@ -681,16 +739,41 @@ export class MooliOfflineService {
   }
 
   private async syncSalesReturnEntry(entry: MooliQueuedWork): Promise<void> {
-    const payload = {
+    const raw = {
       ...(entry.payload as unknown as CreateSalesReturnPayload),
     };
-    const saleId = String(payload.saleId || '');
+    const saleId = String(raw.saleId || entry.meta?.['localSaleId'] || '');
     if (saleId.startsWith('local-') && (await this.isSaleStillQueued(saleId))) {
       throw new Error('Waiting for the sale to sync first.');
     }
-    payload.saleId = await this.resolveRequiredId(saleId);
-    if (!payload.clientReturnId) {
-      payload.clientReturnId = entry.localId || entry.id;
+    raw.saleId = await this.resolveRequiredId(saleId);
+    if (!raw.clientReturnId) {
+      raw.clientReturnId = entry.localId || entry.id;
+    }
+
+    const existing = await this.findExistingSalesReturn(raw.saleId, raw.clientReturnId);
+    if (existing?._id) {
+      if (entry.localId) {
+        await this.cacheValue(this.idMapKey(entry.localId), existing._id);
+      }
+      return;
+    }
+
+    const sale = await firstValueFrom(this.backend.getSaleById(raw.saleId));
+    const previous = await this.listReturnsForSale(raw.saleId);
+    let payload: CreateSalesReturnPayload;
+    try {
+      payload = this.alignReturnPayloadToSale(raw, sale, previous);
+    } catch {
+      // A retry of an already saved return can look like zero remaining qty.
+      const replayed = await this.findExistingSalesReturn(raw.saleId, raw.clientReturnId);
+      if (replayed?._id) {
+        if (entry.localId) {
+          await this.cacheValue(this.idMapKey(entry.localId), replayed._id);
+        }
+        return;
+      }
+      payload = sanitizeSalesReturnPayload(raw, sale);
     }
     const salesReturn = await firstValueFrom(
       this.backend.createSalesReturn(payload, {
@@ -701,6 +784,152 @@ export class MooliOfflineService {
     if (entry.localId && salesReturn?._id) {
       await this.cacheValue(this.idMapKey(entry.localId), salesReturn._id);
     }
+  }
+
+  private async findExistingSalesReturn(
+    saleId: string,
+    clientReturnId?: string,
+  ): Promise<SalesReturn | null> {
+    const id = String(clientReturnId || '').trim();
+    if (!id) {
+      return null;
+    }
+    const items = await this.listReturnsForSale(saleId);
+    return (
+      items.find((item) => String(item.clientReturnId || '') === id) || null
+    );
+  }
+
+  private async listReturnsForSale(saleId: string): Promise<SalesReturn[]> {
+    try {
+      const result = await firstValueFrom(
+        this.backend.listSalesReturns({ saleId, limit: 100 }),
+      );
+      return result.items || [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Map a queued return onto the server sale lines and remaining qty. */
+  private alignReturnPayloadToSale(
+    payload: CreateSalesReturnPayload,
+    sale: Sale,
+    previous: SalesReturn[],
+  ): CreateSalesReturnPayload {
+    const remaining = remainingQtyForSaleLines(sale.items || [], previous);
+    const used = sale.items.map(() => 0);
+    const items: CreateSalesReturnPayload['items'] = [];
+
+    for (const item of payload.items || []) {
+      const qty = Number(item.qty || 0);
+      if (qty <= 0) {
+        continue;
+      }
+      let index = matchSaleLineIndex(sale.items || [], item);
+      if (index == null) {
+        index = (sale.items || []).findIndex(
+          (line, lineIndex) =>
+            String(line.productId) === String(item.productId) &&
+            remaining[lineIndex] - used[lineIndex] > 0,
+        );
+        if (index < 0) {
+          index = null;
+        }
+      }
+      if (index == null) {
+        throw new Error('Return item does not exist in original sale');
+      }
+      const room = Math.max(remaining[index] - used[index], 0);
+      const take = Math.min(qty, room);
+      if (take <= 0) {
+        continue;
+      }
+      used[index] += take;
+      const line = sale.items[index];
+      items.push({
+        productId: String(line.productId),
+        qty: take,
+        saleItemIndex: index,
+        lotId: line.lotId || item.lotId || undefined,
+        lotNumber: line.lotNumber || item.lotNumber || undefined,
+        expiryDate: line.expiryDate || item.expiryDate || undefined,
+        reason: item.reason,
+      });
+    }
+
+    if (!items.length) {
+      throw new Error('Return quantity exceeds sold quantity. Remaining 0.');
+    }
+
+    return sanitizeSalesReturnPayload(
+      {
+        ...payload,
+        items,
+      },
+      sale,
+    );
+  }
+
+  async readQueuedLocalSale(saleId: string): Promise<Sale | null> {
+    const id = String(saleId || '').trim();
+    if (!id) {
+      return null;
+    }
+    const entry = (await this.getQueuedWork('sale')).find(
+      (item) => item.id === id || item.localId === id,
+    );
+    if (!entry) {
+      return null;
+    }
+    const metaSale = entry.meta?.['sale'] as Sale | undefined;
+    if (metaSale && Array.isArray(metaSale.items) && metaSale.items.length) {
+      return {
+        ...metaSale,
+        _id: metaSale._id || entry.localId || entry.id,
+        syncError: entry.status === 'failed' ? entry.error || 'Sync failed' : null,
+      };
+    }
+    const payload = entry.payload as unknown as CreateSalePayload;
+    const localId = entry.localId || entry.id;
+    const invoiceNo = payload.counterBillNo || `POS-${localId.slice(-6).toUpperCase()}`;
+    const items = payload.items || [];
+    const total = items.reduce((sum, item) => {
+      const qty = Number(item.qty || 0) || 0;
+      const unitPrice = Number(item.unitPrice || 0) || 0;
+      const discount = Number(item.discount || 0) || 0;
+      const tax = Number(item.tax || 0) || 0;
+      return sum + Math.max(qty * unitPrice - discount + tax, 0);
+    }, 0);
+    const paidAmount = Number(payload.paidAmount || 0) || 0;
+    return {
+      _id: localId,
+      storeId: payload.storeId,
+      customerId: payload.customerId || null,
+      registerSessionId: payload.registerSessionId || null,
+      invoiceNo,
+      counterBillNo: payload.counterBillNo || invoiceNo,
+      clientSaleId: payload.clientSaleId || null,
+      saleDate: payload.saleDate,
+      items,
+      subtotal: String(total),
+      discount: '0',
+      tax: '0',
+      total: String(total),
+      paidAmount: String(paidAmount),
+      paymentStatus: paidAmount >= total ? 'paid' : paidAmount > 0 ? 'partial' : 'unpaid',
+      status: 'completed',
+      createdAt: entry.createdAt,
+      updatedAt: entry.createdAt,
+      syncError: entry.status === 'failed' ? entry.error || 'Sync failed' : null,
+    };
+  }
+
+  async replaceQueuedWork(
+    id: string,
+    patch: Partial<Pick<MooliQueuedWork, 'status' | 'error' | 'payload' | 'targetId' | 'meta'>>,
+  ): Promise<void> {
+    await this.updateQueuedWork(id, patch);
   }
 
   private async syncPatientEntry(entry: MooliQueuedWork): Promise<void> {
@@ -804,7 +1033,7 @@ export class MooliOfflineService {
 
   private async updateQueuedWork(
     id: string,
-    patch: Partial<Pick<MooliQueuedWork, 'status' | 'error' | 'payload' | 'targetId'>>,
+    patch: Partial<Pick<MooliQueuedWork, 'status' | 'error' | 'payload' | 'targetId' | 'meta'>>,
   ): Promise<void> {
     const current = await this.getValue<MooliQueuedWork>(MooliOfflineService.OUTBOX_STORE, id);
     if (!current) {
@@ -834,8 +1063,20 @@ export class MooliOfflineService {
   }
 
   private errorMessage(error: unknown): string {
-    const value = error as { error?: { message?: string }; message?: string };
-    return value?.error?.message || value?.message || 'Unable to sync offline work.';
+    const value = error as {
+      error?: { message?: string | string[]; details?: Array<{ path?: string; message?: string }> };
+      message?: string;
+    };
+    const raw = value?.error?.message ?? value?.message;
+    const message = Array.isArray(raw) ? raw.filter(Boolean).join(' ') : String(raw || '').trim();
+    const details = (value?.error?.details || [])
+      .map((issue) => [issue.path, issue.message].filter(Boolean).join(': '))
+      .filter(Boolean)
+      .join('; ');
+    if (message && details && !message.includes(details)) {
+      return `${message}: ${details}`;
+    }
+    return message || details || 'Unable to sync offline work.';
   }
 
   private async openDatabase(): Promise<MooliOfflineDatabase | null> {

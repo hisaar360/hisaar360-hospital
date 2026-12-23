@@ -28,7 +28,7 @@ const normalizeLotNumber = (value: unknown): string =>
     .trim()
     .toUpperCase();
 
-const matchSaleLineIndex = (
+export const matchSaleLineIndex = (
   saleItems: PharmacyReturnSaleLineRef[],
   returnItem: PharmacyReturnHistoryItem,
 ): number | null => {
@@ -50,7 +50,6 @@ const matchSaleLineIndex = (
     ) {
       return index;
     }
-    return null;
   }
 
   const lotId = String(returnItem.lotId || '').trim();
@@ -118,4 +117,14 @@ export function allocateReturnedQtyToSaleLines(
   });
 
   return returned;
+}
+
+export function remainingQtyForSaleLines(
+  saleItems: PharmacyReturnSaleLineRef[],
+  returns: Array<{ items?: PharmacyReturnHistoryItem[] }>,
+): number[] {
+  const returned = allocateReturnedQtyToSaleLines(saleItems, returns);
+  return saleItems.map((line, index) =>
+    Math.max(qtyNumber(line.qty) - Number(returned[index] || 0), 0),
+  );
 }

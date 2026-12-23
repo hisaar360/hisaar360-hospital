@@ -67,7 +67,10 @@ import {
   pharmacyExpiryLabel,
 } from '../pharmacy-expiry.util';
 import { formatDateShort } from '../pharmacy-admin.utils';
-import { optionalMongoId } from '../../../shared/utils/pharmacy-return-lines.util';
+import {
+  matchSaleLineIndex,
+  optionalMongoId,
+} from '../../../shared/utils/pharmacy-return-lines.util';
 
 const POS_CATALOG_PAGE_SIZE = 500;
 const POS_CATALOG_MAX_PAGES = 40;
@@ -1599,7 +1602,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         });
       this.toastr.error(
         failedBills.length
-          ? `Sync failed for ${failedBills.join(', ')}. Fix or void those bills before closing register.`
+          ? `Sync failed for ${failedBills.join(', ')}. Fix or cancel those bills before closing register.`
           : 'Sync queued offline POS sales/returns before closing register.',
       );
       void this.syncOfflineWork(false);
@@ -1657,8 +1660,11 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onProductSearchBlur(): void {
-    // Delay so mousedown on a suggestion can fire first.
+    // Delay so focus/mousedown on a suggestion can land before the list closes.
     setTimeout(() => {
+      if (this.isSearchSuggestionFocused()) {
+        return;
+      }
       this.showSearchDropdown = false;
     }, 150);
   }
@@ -1683,6 +1689,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     // Instant local suggestions, then live store stock from API (debounced).
     this.searchResults = this.localProductMatches(raw).slice(0, POS_SEARCH_LIMIT);
     this.showSearchDropdown = true;
+    this.scrollActiveSearchSuggestionIntoView();
     this.searchDebounceTimer = setTimeout(() => {
       this.searchDebounceTimer = null;
       void this.runCatalogSearch(raw);
@@ -1699,9 +1706,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       event.stopPropagation();
       if (hasQuery && suggestions.length) {
         this.showSearchDropdown = true;
-        this.selectedProductIndex = Math.min(
-          this.selectedProductIndex + 1,
-          suggestions.length - 1,
+        this.focusSearchSuggestion(
+          Math.min(Math.max(this.selectedProductIndex, 0), suggestions.length - 1),
         );
         return;
       }
@@ -1722,7 +1728,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       this.showSearchDropdown = true;
-      this.selectedProductIndex = Math.max(this.selectedProductIndex - 1, 0);
+      this.focusSearchSuggestion(suggestions.length - 1);
       return;
     }
 
@@ -1753,11 +1759,56 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     return this.filteredProducts();
   }
 
+  searchSuggestionActiveId(): string | null {
+    if (!this.showSearchDropdown || !this.searchSuggestions().length) {
+      return null;
+    }
+    return `pos-search-option-${this.selectedProductIndex}`;
+  }
+
   selectSearchSuggestion(event: Event, product: ProductCatalogItem): void {
     event.preventDefault();
     this.mergeProductIntoCatalog(product);
     this.addProduct(product);
     this.showSearchDropdown = false;
+  }
+
+  handleSearchSuggestionKeydown(event: KeyboardEvent, index: number): void {
+    const suggestions = this.searchSuggestions();
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.focusSearchSuggestion(Math.min(index + 1, Math.max(suggestions.length - 1, 0)));
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (index <= 0) {
+        this.showSearchDropdown = true;
+        this.focusProductSearch(false);
+        return;
+      }
+      this.focusSearchSuggestion(index - 1);
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      event.stopPropagation();
+      const product = suggestions[index];
+      if (product) {
+        this.mergeProductIntoCatalog(product);
+        void this.addProduct(product);
+        this.showSearchDropdown = false;
+      }
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.showSearchDropdown = false;
+      this.focusProductSearch(false);
+    }
   }
 
   async handleProductSearchEnter(event: Event): Promise<void> {
@@ -1852,12 +1903,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   private async runCatalogSearch(raw: string): Promise<void> {
     const storeId = this.currentStoreId();
     const localHits = this.localProductMatches(raw).slice(0, POS_SEARCH_LIMIT);
+    const keepHighlightId = this.highlightedSearchProductId();
 
     // Paint IndexedDB/in-memory hits immediately — don't wait on slow HTTP.
     this.searchResults = this.rankSearchHits(localHits, raw);
-    this.selectedProductIndex = 0;
+    this.restoreSearchHighlight(keepHighlightId);
     this.showSearchDropdown = true;
     this.clampKeyboardNavigationState();
+    this.scrollActiveSearchSuggestionIntoView();
 
     if (!storeId || !this.canReadProducts || !this.offline.online()) {
       this.searchLoading = false;
@@ -1887,15 +1940,20 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         void this.persistProductsCache(storeId);
       }
 
+      const liveHighlightId = this.highlightedSearchProductId() || keepHighlightId;
       this.searchResults = this.rankSearchHits(items.length ? items : localHits, raw);
-      this.selectedProductIndex = 0;
+      this.restoreSearchHighlight(liveHighlightId);
       this.showSearchDropdown = true;
       this.clampKeyboardNavigationState();
+      this.scrollActiveSearchSuggestionIntoView();
     } catch {
       if (requestId !== this.searchRequestSeq) return;
       // Keep the local hits already painted.
+      const liveHighlightId = this.highlightedSearchProductId() || keepHighlightId;
       this.searchResults = this.rankSearchHits(localHits, raw);
+      this.restoreSearchHighlight(liveHighlightId);
       this.showSearchDropdown = true;
+      this.scrollActiveSearchSuggestionIntoView();
     } finally {
       if (requestId === this.searchRequestSeq) {
         this.searchLoading = false;
@@ -2589,12 +2647,13 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const returnedSale = this.recentSales.find(
       (sale) => String(sale._id) === String(salesReturn.saleId || ''),
     );
+    const localBillAdjusted = String(salesReturn.saleId || '').startsWith('local-');
     const creditCustomerId = returnedSale?.customerId || salesReturn.customerId;
     const unpaidCredit =
       returnedSale != null
         ? Number(returnedSale.paidAmount || 0) <= 0
         : Number(salesReturn.refundAmount || 0) <= 0;
-    if (creditCustomerId && unpaidCredit) {
+    if (!localBillAdjusted && creditCustomerId && unpaidCredit) {
       this.adjustLocalCustomerCredit(creditCustomerId, -Number(salesReturn.total || 0));
     }
     if (this.offline.online() && creditCustomerId) {
@@ -4500,9 +4559,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     showToast = true,
     options?: { includeFailed?: boolean; refreshStock?: boolean },
   ): Promise<void> {
-    if (!this.offline.online()) {
+    const reachable = await this.offline.probeApiReachable();
+    if (!reachable) {
       if (showToast) {
-        this.toastr.info('POS sales will sync when internet is back.');
+        this.toastr.error(
+          this.offline.online() || navigator.onLine
+            ? 'Pharmacy server is unreachable. Queued bills stay on this counter.'
+            : 'POS sales will sync when internet is back.',
+        );
       }
       return;
     }
@@ -4516,6 +4580,15 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       this.refreshLocalStockAfterTransaction();
       this.refreshRegisterState();
     }
+    if (result.unreachable) {
+      if (showToast) {
+        this.toastr.error(
+          result.errors?.find((message) => Boolean(message)) ||
+            'Pharmacy server is unreachable. Queued bills stay on this counter.',
+        );
+      }
+      return;
+    }
     if (result.syncedCount > 0) {
       this.loadRecentSales();
       this.loadCustomers();
@@ -4526,7 +4599,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       if (showToast) {
         const reason = result.errors?.find((message) => Boolean(message));
         this.toastr.error(
-          `${result.failedCount} queued sale/return(s) failed to sync.${reason ? ` ${reason}` : ' Check stock and tap Sync to retry.'}`,
+          `${result.failedCount} queued sale/return(s) failed to sync.${reason ? ` ${reason}` : ' Tap Sync to retry.'}`,
         );
       }
     } else if (showToast) {
@@ -4758,7 +4831,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       const serverId = await this.offline.getSyncedRemoteId(localSaleId);
       this.toastr.error(
         serverId && serverId !== localSaleId
-          ? 'This bill is already synced. Use Return Sale instead of void.'
+          ? 'This bill is already synced. Use Return Sale instead of cancel.'
           : 'Local sale not found in the sync queue.',
       );
       return false;
@@ -4778,7 +4851,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       );
     });
     if (hasQueuedReturn) {
-      this.toastr.error('This bill already has a queued return. Sync or finish that return before voiding the bill.');
+      this.toastr.error('This bill already has a queued return. Sync or finish that return before cancelling the bill.');
       return false;
     }
 
@@ -4801,7 +4874,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     this.recentSales = this.recentSales.filter(
       (sale) => sale._id !== entry.id && sale._id !== entry.localId,
     );
-    this.showPosMessage('Local bill voided. Stock restored on this counter.', 'success');
+    this.showPosMessage('Bill cancelled. Stock restored on this counter.', 'success');
     return true;
   }
 
@@ -4813,6 +4886,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const clientReturnId = payload.clientReturnId || this.offline.buildClientId();
     const idempotencyKey = this.offline.buildIdempotencyKey(clientReturnId);
     const localSaleId = String(payload.saleId || '');
+    if (localSaleId.startsWith('local-') && (await this.offline.isSaleStillQueued(localSaleId))) {
+      await this.applyPartialReturnToQueuedSale(localSaleId, payload);
+      return;
+    }
     const mappedSaleId = localSaleId.startsWith('local-')
       ? await this.offline.getSyncedRemoteId(localSaleId)
       : localSaleId;
@@ -4857,6 +4934,140 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.offline.online()) {
       void this.syncOfflineWork(false);
     }
+  }
+
+  /** Unsynced bill: return selected qty and keep the rest of the POS bill. */
+  private async applyPartialReturnToQueuedSale(
+    localSaleId: string,
+    payload: CreateSalesReturnPayload,
+  ): Promise<void> {
+    const entry = (await this.offline.getQueuedWork('sale')).find(
+      (item) => item.id === localSaleId || item.localId === localSaleId,
+    );
+    if (!entry) {
+      this.toastr.error('Local sale not found in the sync queue.');
+      return;
+    }
+
+    const salePayload = { ...(entry.payload as unknown as CreateSalePayload) };
+    const sale = {
+      ...((entry.meta?.['sale'] as Sale | undefined) || this.saleFromQueuedWork(entry)),
+    };
+    const items = (sale.items || []).map((item) => ({ ...item }));
+    let returnValue = 0;
+
+    for (const request of payload.items || []) {
+      const qty = Number(request.qty || 0);
+      if (qty <= 0) {
+        continue;
+      }
+      let index = matchSaleLineIndex(items, request);
+      if (index == null) {
+        index = items.findIndex(
+          (line) =>
+            String(line.productId) === String(request.productId) && Number(line.qty || 0) > 0,
+        );
+        if (index < 0) {
+          index = null;
+        }
+      }
+      if (index == null || !items[index]) {
+        this.toastr.error('Return item does not exist on this bill.');
+        return;
+      }
+      const line = items[index];
+      const soldQty = Number(line.qty || 0);
+      if (qty - soldQty > 0.000001) {
+        this.toastr.error('Return quantity exceeds sold quantity.');
+        return;
+      }
+      const lineTotal = this.roundMoney(
+        Number(line.total || 0) > 0
+          ? Number(line.total || 0)
+          : Math.max(soldQty * Number(line.unitPrice || 0) - Number(line.discount || 0), 0),
+      );
+      const lineReturnValue =
+        qty >= soldQty ? lineTotal : this.roundMoney((lineTotal * qty) / soldQty);
+      returnValue = this.roundMoney(returnValue + lineReturnValue);
+      const remainingQty = this.roundMoney(soldQty - qty);
+      const remainingDiscount =
+        soldQty > 0 ? this.roundMoney((Number(line.discount || 0) * remainingQty) / soldQty) : 0;
+      items[index] = {
+        ...line,
+        qty: remainingQty,
+        discount: remainingDiscount,
+        total: this.roundMoney(Math.max(lineTotal - lineReturnValue, 0)),
+      };
+      if (salePayload.items[index]) {
+        salePayload.items[index] = {
+          ...salePayload.items[index],
+          qty: remainingQty,
+          discount: remainingDiscount,
+        };
+      }
+    }
+
+    const remainingItems = items.filter((item) => Number(item.qty || 0) > 0.000001);
+    const remainingPayloadItems = (salePayload.items || []).filter(
+      (item) => Number(item.qty || 0) > 0.000001,
+    );
+    const previousPaid = this.roundMoney(sale.paidAmount || salePayload.paidAmount || 0);
+    const refundAmount = this.roundMoney(
+      Math.min(Number(payload.refundAmount || returnValue), previousPaid, returnValue),
+    );
+    const unpaid = previousPaid <= 0;
+
+    if (
+      unpaid &&
+      salePayload.settlementMode !== 'ENCOUNTER' &&
+      salePayload.customerId
+    ) {
+      this.adjustLocalCustomerCredit(salePayload.customerId, -returnValue);
+    }
+
+    if (!remainingItems.length) {
+      await this.offline.removeQueuedWork(entry.id);
+      await this.refreshPendingStockDeltas();
+      await this.persistProductsCache();
+      this.recentSales = this.recentSales.filter(
+        (item) => item._id !== entry.id && item._id !== entry.localId,
+      );
+      this.showPosMessage('All medicines returned. Local bill closed and stock restored.', 'success');
+      return;
+    }
+
+    const nextTotal = this.roundMoney(
+      remainingItems.reduce((sum, item) => sum + Number(item.total || 0), 0),
+    );
+    const nextPaid = this.roundMoney(Math.max(previousPaid - refundAmount, 0));
+    const nextSale: Sale = {
+      ...sale,
+      items: remainingItems,
+      subtotal: String(nextTotal),
+      total: String(nextTotal),
+      paidAmount: String(Math.min(nextPaid, nextTotal)),
+      paymentStatus:
+        nextPaid >= nextTotal ? 'paid' : nextPaid > 0 ? 'partial' : 'unpaid',
+      updatedAt: new Date().toISOString(),
+    };
+    await this.offline.replaceQueuedWork(entry.id, {
+      payload: {
+        ...salePayload,
+        items: remainingPayloadItems,
+        paidAmount: nextSale.paidAmount,
+      },
+      meta: {
+        ...(entry.meta || {}),
+        sale: nextSale,
+      },
+    });
+    await this.refreshPendingStockDeltas();
+    await this.persistProductsCache();
+    this.recentSales = this.mergeSales([
+      nextSale,
+      ...this.recentSales.filter((item) => item._id !== nextSale._id),
+    ]);
+    this.showPosMessage('Return saved on this bill. Remaining medicines stay sold.', 'success');
   }
 
   private async saleForReturnLots(
@@ -6249,12 +6460,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       }
     }
 
-    if (this.isSearchInputTarget(event.target)) {
+    if (this.isSearchInputTarget(event.target) || this.isSearchSuggestionTarget(event.target)) {
       switch (event.key) {
         case 'ArrowDown':
         case 'ArrowUp':
         case 'Enter':
-          // Handled by handleProductSearchKeydown on the search input (dropdown UX).
+        case ' ':
+        case 'Escape':
+          // Handled by search input / suggestion row so focus can land on a medicine.
           return false;
         case 'Tab':
           event.preventDefault();
@@ -6615,6 +6828,60 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   private focusElement(selector: string): void {
     const element = document.querySelector(selector) as HTMLElement | null;
     element?.focus();
+  }
+
+  private highlightedSearchProductId(): string {
+    const item = this.searchSuggestions()[this.selectedProductIndex];
+    return item?._id ? String(item._id) : '';
+  }
+
+  private restoreSearchHighlight(productId: string): void {
+    const suggestions = this.searchSuggestions();
+    if (!suggestions.length) {
+      this.selectedProductIndex = 0;
+      return;
+    }
+    const index = productId
+      ? suggestions.findIndex((item) => String(item._id) === productId)
+      : -1;
+    this.selectedProductIndex = index >= 0 ? index : Math.min(this.selectedProductIndex, suggestions.length - 1);
+    if (this.selectedProductIndex < 0) {
+      this.selectedProductIndex = 0;
+    }
+  }
+
+  private scrollActiveSearchSuggestionIntoView(): void {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    window.setTimeout(() => {
+      const item = this.searchSuggestionElement(this.selectedProductIndex);
+      item?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }
+
+  private searchSuggestionElement(index: number): HTMLElement | null {
+    if (typeof document === 'undefined') {
+      return null;
+    }
+    return document.querySelector(
+      `.storepos-search-dropdown__item[data-search-suggest-index="${index}"]`,
+    ) as HTMLElement | null;
+  }
+
+  private focusSearchSuggestion(index: number): void {
+    const suggestions = this.searchSuggestions();
+    if (!suggestions.length) {
+      return;
+    }
+    this.keyboardZone = 'search';
+    this.selectedProductIndex = Math.min(Math.max(index, 0), suggestions.length - 1);
+    this.showSearchDropdown = true;
+    window.setTimeout(() => {
+      const item = this.searchSuggestionElement(this.selectedProductIndex);
+      item?.focus();
+      item?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
   }
 
   private focusProductSearch(selectText = false, clearQuery = false): void {
@@ -7136,6 +7403,18 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     return Boolean(
       element?.matches?.('.storepos-search-box input[type="search"]'),
     );
+  }
+
+  private isSearchSuggestionTarget(target: EventTarget | null): boolean {
+    const element = target as HTMLElement | null;
+    return Boolean(element?.closest?.('.storepos-search-dropdown__item'));
+  }
+
+  private isSearchSuggestionFocused(): boolean {
+    if (typeof document === 'undefined') {
+      return false;
+    }
+    return this.isSearchSuggestionTarget(document.activeElement);
   }
 
   private isCartKeyboardTarget(target: EventTarget | null): boolean {

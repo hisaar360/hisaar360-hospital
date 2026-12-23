@@ -133,12 +133,18 @@
 }
 
 .storepos-search-dropdown__item:hover,
-.storepos-search-dropdown__item.is-active {
-  background: #ecfeff;
+.storepos-search-dropdown__item.is-active,
+.storepos-search-dropdown__item:focus,
+.storepos-search-dropdown__item:focus-visible {
+  background: #ccfbf1;
 }
 
-.storepos-search-dropdown__item.is-active {
-  box-shadow: inset 3px 0 0 #0f766e;
+.storepos-search-dropdown__item.is-active,
+.storepos-search-dropdown__item:focus,
+.storepos-search-dropdown__item:focus-visible {
+  box-shadow: inset 4px 0 0 #0f766e;
+  outline: 2px solid #0f766e;
+  outline-offset: -2px;
 }
 
 .storepos-search-dropdown__item.is-near-expiry {
@@ -147,11 +153,14 @@
 
 .storepos-search-dropdown__item.is-near-expiry:hover,
 .storepos-search-dropdown__item.is-near-expiry.is-active {
-  background: #fff1f2;
+  background: #ffe4e6;
 }
 
-.storepos-search-dropdown__item.is-near-expiry.is-active {
-  box-shadow: inset 3px 0 0 #e11d48;
+.storepos-search-dropdown__item.is-near-expiry.is-active,
+.storepos-search-dropdown__item.is-near-expiry:focus,
+.storepos-search-dropdown__item.is-near-expiry:focus-visible {
+  box-shadow: inset 4px 0 0 #e11d48;
+  outline-color: #e11d48;
 }
 
 .storepos-search-dropdown__main {

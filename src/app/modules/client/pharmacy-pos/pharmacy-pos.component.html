@@ -11,11 +11,17 @@
                             (ngModelChange)="onProductSearchChange()"
                             (keydown)="handleProductSearchKeydown($event)"
                             (blur)="onProductSearchBlur()"
-                            autocomplete="off" />
+                            autocomplete="off"
+                            role="combobox"
+                            aria-autocomplete="list"
+                            aria-controls="pos-search-suggestions"
+                            [attr.aria-expanded]="showSearchDropdown && !!productSearch.trim()"
+                            [attr.aria-activedescendant]="searchSuggestionActiveId()" />
                         <i class="fa fa-barcode"></i>
                     </label>
                     <div
                         class="storepos-search-dropdown"
+                        id="pos-search-suggestions"
                         *ngIf="showSearchDropdown && productSearch.trim()"
                         role="listbox"
                         aria-label="Product suggestions"
@@ -28,9 +34,15 @@
                             class="storepos-search-dropdown__item"
                             *ngFor="let product of searchSuggestions(); let i = index"
                             role="option"
+                            tabindex="-1"
+                            [id]="'pos-search-option-' + i"
+                            [attr.data-search-suggest-index]="i"
                             [attr.aria-selected]="i === selectedProductIndex"
                             [class.is-active]="i === selectedProductIndex"
                             [class.is-near-expiry]="isNearExpiryProduct(product)"
+                            (mouseenter)="selectedProductIndex = i"
+                            (focus)="selectedProductIndex = i"
+                            (keydown)="handleSearchSuggestionKeydown($event, i)"
                             (mousedown)="selectSearchSuggestion($event, product)"
                         >
                             <span class="storepos-search-dropdown__main">
@@ -74,13 +86,13 @@
                     {{ offline.statusLabel() }}
                 </span>
                 <span class="storepos-connection-pill failed" *ngIf="offline.failedCount() > 0"
-                    data-tooltip="Some queued sales/returns failed (often stock conflict). Tap Sync after refreshing stock.">
+                    data-tooltip="Some queued sales or returns failed. Tap Sync to retry and read the server reason.">
                     {{ offline.failedCount() }} failed — tap Sync
                 </span>
                 <button type="button" class="storepos-icon-btn" aria-label="Refresh stock and sync offline work"
                     data-tour="pos-sync"
                     data-tooltip="Refresh store stock and push queued sales when online"
-                    [disabled]="!offline.online() || offline.syncing()"
+                    [disabled]="offline.syncing()"
                     (click)="syncOfflineWork()">
                     <i class="fa" [ngClass]="offline.syncing() ? 'fa-spinner fa-spin' : 'fa-refresh'"></i>
                 </button>
