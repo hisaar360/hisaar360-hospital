@@ -9,10 +9,18 @@ import { BackendService } from '../../../core/services/backend.service';
 import { PharmacyOpenReturnModalComponent } from '../../../shared/components/pharmacy-open-return-modal/pharmacy-open-return-modal.component';
 import { Sale, SalesReturn, Store } from '../../../shared/models/hospital.model';
 import { clampMoney, moneyLte, roundMoney, sumMoney } from '../../../shared/utils/money';
+import {
+  allocateReturnedQtyToSaleLines,
+  optionalMongoId,
+} from '../../../shared/utils/pharmacy-return-lines.util';
 import { formatCurrency, formatDate, readAssignedStoreId, toDateInputValue } from '../pharmacy-admin.utils';
 
 interface SalesReturnLine {
   productId: string;
+  saleItemIndex: number;
+  lotId?: string | null;
+  lotNumber?: string | null;
+  expiryDate?: string | null;
   name?: string;
   sku?: string;
   soldQty: number;
@@ -255,8 +263,12 @@ export class PharmacySalesReturnsComponent implements OnInit {
     this.selectedSale = sale;
     this.refundTouched = false;
     this.previousRefund = 0;
-    this.returnLines = (sale.items || []).map((item) => ({
+    this.returnLines = (sale.items || []).map((item, saleItemIndex) => ({
       productId: item.productId,
+      saleItemIndex,
+      lotId: item.lotId || null,
+      lotNumber: item.lotNumber || null,
+      expiryDate: item.expiryDate || null,
       name: item.name,
       sku: item.sku,
       soldQty: Number(item.qty || 0),
@@ -274,15 +286,9 @@ export class PharmacySalesReturnsComponent implements OnInit {
         }
         const previous = (result.items || []).filter((item) => item.status === 'completed');
         this.previousRefund = sumMoney(previous.map((item) => item.refundAmount || 0));
+        const returnedByLine = allocateReturnedQtyToSaleLines(sale.items || [], previous);
         for (const line of this.returnLines) {
-          line.returnedQty = previous.reduce(
-            (sum, record) =>
-              sum +
-              (record.items || [])
-                .filter((item) => String(item.productId) === String(line.productId))
-                .reduce((acc, item) => acc + Number(item.qty || 0), 0),
-            0,
-          );
+          line.returnedQty = Number(returnedByLine[line.saleItemIndex] || 0);
         }
         this.syncRefund();
       },
@@ -336,6 +342,10 @@ export class PharmacySalesReturnsComponent implements OnInit {
         productId: line.productId,
         qty: Number(line.qty),
         reason: line.reason.trim() || undefined,
+        saleItemIndex: line.saleItemIndex,
+        lotId: optionalMongoId(line.lotId),
+        lotNumber: line.lotNumber || undefined,
+        expiryDate: line.expiryDate || undefined,
       }));
 
     if (!items.length) {

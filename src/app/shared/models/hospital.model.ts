@@ -1194,6 +1194,9 @@ export interface Sale {
   userId?: string;
   registerSessionId?: string | null;
   invoiceNo: string;
+  /** Stable counter bill number printed on the receipt, even before sync. */
+  counterBillNo?: string | null;
+  clientSaleId?: string | null;
   saleDate: string;
   items: SaleItem[];
   subtotal: string;
@@ -1204,6 +1207,8 @@ export interface Sale {
   paymentStatus: 'unpaid' | 'partial' | 'paid';
   status: SaleStatus;
   note?: string;
+  /** Local queue sync failure, shown in POS history. */
+  syncError?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1254,6 +1259,8 @@ export interface CreateSalePayload {
   attributedDoctorId?: string;
   /** Stable client id for local-first / offline sync (idempotent create). */
   clientSaleId?: string;
+  /** Stable POS bill number printed on the receipt and used for search/return. */
+  counterBillNo?: string;
 }
 
 export interface CreateSaleResponse {
@@ -1301,6 +1308,10 @@ export interface ReturnItem {
   unitCost?: number | string;
   total?: number | string;
   reason?: string;
+  saleItemIndex?: number | null;
+  lotId?: string | null;
+  lotNumber?: string | null;
+  expiryDate?: string | null;
 }
 
 export interface SalesReturn {
@@ -1335,10 +1346,15 @@ export interface CreateSalesReturnPayload {
     productId: string;
     qty: number;
     reason?: string;
+    saleItemIndex?: number;
+    lotId?: string | null;
+    lotNumber?: string;
+    expiryDate?: string | null;
   }>;
   refundAmount?: number;
   paymentMethod?: Exclude<SalePaymentMethod, 'check'>;
   paymentReferenceNo?: string;
+  registerSessionId?: string;
   /** Stable client id for local-first / offline sync (idempotent create). */
   clientReturnId?: string;
 }
@@ -1388,6 +1404,7 @@ export interface RegisterSessionSummary {
   totalUnpaidBalance: number | string;
   totalExpenses: number | string;
   cashExpenses: number | string;
+  cashRefunds?: number | string;
   expectedCashInDrawer: number | string;
 }
 

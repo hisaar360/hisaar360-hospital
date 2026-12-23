@@ -293,6 +293,7 @@
                       <td class="ph-line-name">
                         <strong>{{ line.name || line.productId }}</strong>
                         <small *ngIf="line.sku">{{ line.sku }}</small>
+                        <small *ngIf="line.lotNumber">Batch {{ line.lotNumber }}</small>
                       </td>
                       <td class="text-end">{{ line.soldQty }}</td>
                       <td class="text-end">{{ line.returnedQty }}</td>

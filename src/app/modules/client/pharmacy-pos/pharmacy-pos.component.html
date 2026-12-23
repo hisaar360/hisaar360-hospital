@@ -414,7 +414,7 @@
                             <div class="storepos-discount-cell">
                                 <ng-container *ngIf="itemDiscountEligible(i); else discountLocked">
                                     <div class="storepos-discount-entry">
-                                        <input type="number" min="0" step="0.5" data-kb-cart-cell
+                                        <input type="number" min="0" step="0.01" data-kb-cart-cell
                                             [value]="lineDiscountDisplayValue(i)" (focus)="setCartCellFocus(i, 4)"
                                             [max]="lineDiscountMaxValue(i)" title="Line discount"
                                             aria-label="Line discount value" (paste)="$event.preventDefault()"
@@ -532,7 +532,7 @@
                 </label>
                 <label>
                     Paid
-                    <input type="number" min="0" [(ngModel)]="paidAmount" (ngModelChange)="onPaidAmountChange($event)"
+                    <input type="number" min="0" [ngModel]="paidAmount" readonly
                         data-kb-dock-index="1"
                         [class.keyboard-active]="keyboardZone === 'actions' && selectedDockIndex === 1"
                         (focus)="setKeyboardZone('actions', 1)" />
@@ -559,10 +559,10 @@
                         [class.keyboard-active]="keyboardZone === 'actions' && selectedDockIndex === 2"
                         (focus)="setKeyboardZone('actions', 2)" />
                 </label>
-                <label *ngIf="paymentMethod === 'bank' || paymentMethod === 'check'">
-                    {{ paymentMethod === 'bank' ? 'Transaction ID' : 'Check / Ref No' }}
+                <label *ngIf="paymentMethod === 'bank' || paymentMethod === 'check' || paymentMethod === 'online' || paymentMethod === 'wallet'">
+                    {{ paymentMethod === 'check' ? 'Check / Ref No' : 'Transaction ID' }}
                     <input type="text" [(ngModel)]="paymentTransactionId" maxlength="100"
-                        [placeholder]="paymentMethod === 'bank' ? 'Txn / reference ID' : 'Check number'"
+                        [placeholder]="paymentMethod === 'check' ? 'Check number' : 'Txn / reference ID'"
                         autocomplete="off" data-kb-dock-index="5"
                         [class.keyboard-active]="keyboardZone === 'actions' && selectedDockIndex === 5"
                         (focus)="setKeyboardZone('actions', 5)" />
@@ -809,10 +809,11 @@
                     <span>Action</span>
                 </div>
                 <div class="history-row" *ngFor="let sale of recentSales">
-                    <strong>{{ sale.invoiceNo }}</strong>
+                    <strong>{{ saleBillLabel(sale) }}</strong>
                     <span>{{ formatPosDate(sale.saleDate) }}</span>
                     <span>{{ saleItemsSummary(sale) }}</span>
-                    <span class="status-pill">{{ sale.paymentStatus }}</span>
+                    <span class="status-pill">{{ sale.syncError ? 'Sync failed' : sale.paymentStatus }}</span>
+                    <small *ngIf="sale.syncError">{{ sale.syncError }}</small>
                     <span>{{ formatCurrency(sale.total) }}</span>
                     <span>{{ formatCurrency(sale.paidAmount) }}</span>
                     <div class="history-action-cell">
@@ -840,6 +841,7 @@
     [registerSessionId]="registerSession?.status === 'open' ? registerSession?._id || null : null"
     [preferRegisterSession]="true"
     [localQueuedSales]="recentLocalQueuedSales"
+    [customers]="customers"
     [localFirst]="true"
     (closed)="closeSaleReturn()"
     (completed)="onSaleReturnCompleted($event)"

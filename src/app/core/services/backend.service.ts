@@ -1419,6 +1419,13 @@ export class BackendService {
     );
   }
 
+  getMaxCounterBillSeq(storeId: string): Observable<{ storeId: string; maxSeq: number; counterBillNo: string | null }> {
+    return this.get<{ storeId: string; maxSeq: number; counterBillNo: string | null }>(
+      `${CONFIG.sales}/counter-bill-seq`,
+      { storeId },
+    ).pipe(map((response) => this.unwrapData(response)));
+  }
+
   getSales(params?: Record<string, unknown>): Observable<ListResult<Sale>> {
     return this.get<PaginatedResponse<Sale>>(CONFIG.sales, params).pipe(
       map((response) => this.unwrapData(response))

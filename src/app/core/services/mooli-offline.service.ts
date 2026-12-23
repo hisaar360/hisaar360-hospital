@@ -18,7 +18,8 @@ export type MooliOfflineEntity =
   | 'appointment'
   | 'prescription'
   | 'sale'
-  | 'sales_return';
+  | 'sales_return'
+  | 'appointment_fee';
 export type MooliOfflineOperation = 'create' | 'update' | 'status';
 export type MooliOfflineStatus = 'queued' | 'syncing' | 'failed';
 
@@ -146,6 +147,12 @@ export class MooliOfflineService {
     return `${user?.hospitalId || user?.companyId || 'tenant'}:${user?._id || 'user'}`;
   }
 
+  /** Store-level key so every cashier on this PC shares one POS bill sequence. */
+  storeScopeKey(): string {
+    const user = this.currentUser();
+    return `${user?.hospitalId || user?.companyId || 'tenant'}`;
+  }
+
   buildLocalId(prefix: MooliOfflineEntity): string {
     return `local-${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   }
@@ -159,6 +166,49 @@ export class MooliOfflineService {
 
   buildIdempotencyKey(seed?: string): string {
     return seed || this.buildClientId();
+  }
+
+  private billSeqChain: Promise<unknown> = Promise.resolve();
+
+  /** Stable receipt number. It stays the same after the sale syncs to the server. */
+  private counterBillSeqKey(storeId: string): string {
+    return ['pos-bill-seq', this.storeScopeKey(), storeId || 'store'].join(':');
+  }
+
+  async seedCounterBillSeq(storeId: string, serverMax: number): Promise<void> {
+    const key = this.counterBillSeqKey(storeId);
+    const current = Number(await this.readCachedValue<number>(key, 0)) || 0;
+    const nextFloor = Math.max(current, Math.max(0, Math.floor(Number(serverMax) || 0)));
+    if (nextFloor !== current) {
+      await this.cacheValue(key, nextFloor);
+    }
+  }
+
+  async nextCounterBillNo(storeId: string): Promise<string> {
+    const run = this.billSeqChain.then(async () => {
+      const key = this.counterBillSeqKey(storeId);
+      const legacyKey = this.cacheKey('pos-bill-seq', storeId || 'store');
+      let current = Math.max(
+        Number(await this.readCachedValue<number>(key, 0)) || 0,
+        Number(await this.readCachedValue<number>(legacyKey, 0)) || 0,
+      );
+      if (current === 0 && this.online() && storeId) {
+        try {
+          const remote = await firstValueFrom(this.backend.getMaxCounterBillSeq(storeId));
+          current = Math.max(current, Number(remote?.maxSeq || 0));
+        } catch {
+          // Keep the local sequence if the server max cannot be read.
+        }
+      }
+      const next = current + 1;
+      await this.cacheValue(key, next);
+      return `POS-${String(next).padStart(6, '0')}`;
+    });
+    this.billSeqChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   shouldQueue(error?: unknown): boolean {
@@ -251,6 +301,15 @@ export class MooliOfflineService {
             continue;
           }
           products.set(productId, (products.get(productId) || 0) + qty);
+          const lotId = String(
+            (item as { lotId?: string }).lotId ||
+              (entry.meta?.['lotByProduct'] as Record<string, string> | undefined)?.[productId] ||
+              '',
+          ).trim();
+          if (lotId) {
+            const lotKey = `${productId}:${lotId}`;
+            lots.set(lotKey, (lots.get(lotKey) || 0) + qty);
+          }
         }
       }
     }
@@ -394,6 +453,12 @@ export class MooliOfflineService {
           await this.removeQueuedWork(entry.id);
           syncedCount += 1;
         } catch (error) {
+          const message = this.errorMessage(error);
+          if (message.startsWith('Waiting for ')) {
+            await this.updateQueuedWork(entry.id, { status: 'queued', error: message });
+            return;
+          }
+
           if (!this.online() || this.isNetworkFailure(error)) {
             await this.updateQueuedWork(entry.id, { status: 'queued', error: undefined });
             if (!this.online()) {
@@ -401,12 +466,11 @@ export class MooliOfflineService {
               return;
             }
             failedCount += 1;
-            errors.push(this.errorMessage(error));
+            errors.push(message);
             return;
           }
 
           failedCount += 1;
-          const message = this.errorMessage(error);
           errors.push(message);
           await this.updateQueuedWork(entry.id, {
             status: 'failed',
@@ -467,6 +531,37 @@ export class MooliOfflineService {
 
     if (entry.entity === 'sales_return') {
       await this.syncSalesReturnEntry(entry);
+      return;
+    }
+
+    if (entry.entity === 'appointment_fee') {
+      await this.syncAppointmentFeeEntry(entry);
+    }
+  }
+
+  private async syncAppointmentFeeEntry(entry: MooliQueuedWork): Promise<void> {
+    const payload = entry.payload as {
+      appointmentId?: string;
+      method?: string;
+      collectedByChannel?: string;
+    };
+    const appointmentId = String(payload.appointmentId || entry.targetId || '').trim();
+    if (!appointmentId) {
+      throw new Error('Consultation fee is missing the appointment.');
+    }
+    try {
+      await firstValueFrom(
+        this.backend.collectAppointmentFee(appointmentId, {
+          method: payload.method || 'cash',
+          collectedByChannel: payload.collectedByChannel || 'pharmacy',
+        }),
+      );
+    } catch (error) {
+      const message = this.errorMessage(error).toLowerCase();
+      if (message.includes('already') && message.includes('paid')) {
+        return;
+      }
+      throw error;
     }
   }
 
@@ -476,6 +571,10 @@ export class MooliOfflineService {
     const payload = { ...(entry.payload as unknown as CreateSalePayload) };
     if (!payload.clientSaleId) {
       payload.clientSaleId = entry.localId || entry.id;
+    }
+    const metaSale = entry.meta?.['sale'] as { counterBillNo?: string; invoiceNo?: string } | undefined;
+    if (!payload.counterBillNo) {
+      payload.counterBillNo = metaSale?.counterBillNo || metaSale?.invoiceNo || undefined;
     }
 
     payload.patientId = await this.resolveOptionalLocalId(payload.patientId);
@@ -501,9 +600,18 @@ export class MooliOfflineService {
     const invoiceNo = sale?.invoiceNo || null;
     if (!localOnly && entry.localId && sale?._id) {
       await this.cacheValue(this.idMapKey(entry.localId), sale._id);
+      await this.rewriteQueuedReturnSaleId(entry.localId, sale._id);
       if (invoiceNo) {
         await this.cacheValue(this.invoiceMapKey(entry.localId), invoiceNo);
         await this.cacheValue(this.invoiceMapKey(entry.id), invoiceNo);
+      }
+      if (payload.counterBillNo) {
+        await this.cacheValue(this.counterBillMapKey(payload.counterBillNo), {
+          localId: entry.localId,
+          serverId: sale._id,
+          invoiceNo,
+          counterBillNo: payload.counterBillNo,
+        });
       }
     }
     return { invoiceNo, localOnly };
@@ -530,6 +638,43 @@ export class MooliOfflineService {
     return `invoice-map:${this.scopeKey()}:${localId}`;
   }
 
+  private counterBillMapKey(counterBillNo: string): string {
+    return `counter-bill:${this.scopeKey()}:${String(counterBillNo || '').trim().toUpperCase()}`;
+  }
+
+  async findSyncedSaleByCounterBillNo(
+    counterBillNo: string,
+  ): Promise<{ localId?: string; serverId?: string; invoiceNo?: string | null; counterBillNo?: string } | null> {
+    const key = String(counterBillNo || '').trim();
+    if (!key) {
+      return null;
+    }
+    return this.readCachedValue(this.counterBillMapKey(key), null);
+  }
+
+  private async rewriteQueuedReturnSaleId(localSaleId: string, serverSaleId: string): Promise<void> {
+    const returns = await this.getQueuedWork('sales_return');
+    for (const entry of returns) {
+      const payload = entry.payload as unknown as CreateSalesReturnPayload;
+      const localId = String(entry.meta?.['localSaleId'] || payload.saleId || '');
+      if (localId !== localSaleId && String(payload.saleId || '') !== localSaleId) {
+        continue;
+      }
+      await this.updateQueuedWork(entry.id, {
+        payload: { ...payload, saleId: serverSaleId },
+      });
+    }
+  }
+
+  async isSaleStillQueued(saleId: string): Promise<boolean> {
+    const id = String(saleId || '').trim();
+    if (!id) {
+      return false;
+    }
+    const entries = await this.getQueuedWork('sale');
+    return entries.some((entry) => entry.id === id || entry.localId === id);
+  }
+
   private isNetworkFailure(error: unknown): boolean {
     const status = Number((error as { status?: number } | null)?.status ?? -1);
     return status === 0 || status === 502 || status === 503 || status === 504;
@@ -539,7 +684,11 @@ export class MooliOfflineService {
     const payload = {
       ...(entry.payload as unknown as CreateSalesReturnPayload),
     };
-    payload.saleId = await this.resolveRequiredId(String(payload.saleId || ''));
+    const saleId = String(payload.saleId || '');
+    if (saleId.startsWith('local-') && (await this.isSaleStillQueued(saleId))) {
+      throw new Error('Waiting for the sale to sync first.');
+    }
+    payload.saleId = await this.resolveRequiredId(saleId);
     if (!payload.clientReturnId) {
       payload.clientReturnId = entry.localId || entry.id;
     }
@@ -644,6 +793,7 @@ export class MooliOfflineService {
       prescription: 3,
       sale: 4,
       sales_return: 5,
+      appointment_fee: 6,
     };
 
     return [...entries].sort((first, second) => {

@@ -20,6 +20,10 @@ import {
 } from '../../models/hospital.model';
 import { formatCurrency } from '../../../modules/client/pharmacy-admin.utils';
 import { clampMoney, moneyLte, roundMoney, sumMoney } from '../../utils/money';
+import {
+  allocateReturnedQtyToSaleLines,
+  optionalMongoId,
+} from '../../utils/pharmacy-return-lines.util';
 import { PharmacySaleReturnLine } from './pharmacy-sale-return-modal.models';
 
 /** Offline return picker keeps this many calendar days of completed sales. */
@@ -54,6 +58,8 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
   @Input() localQueuedSales: Sale[] = [];
   /** When true, never wait on HTTP — always queue return via parent. */
   @Input() localFirst = false;
+  /** POS customers, used to find an old bill by customer name. */
+  @Input() customers: Array<{ _id?: string; name?: string }> = [];
 
   @Output() closed = new EventEmitter<void>();
   @Output() completed = new EventEmitter<SalesReturn>();
@@ -94,21 +100,52 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     }
   }
 
+  /** True only while this bill is still waiting in the local sync queue. */
+  selectedSaleUnsynced = false;
+  selectedSaleHasQueuedReturn = false;
+
   get isSelectedLocalSale(): boolean {
-    return Boolean(this.selectedReturnSale && this.isLocalSaleId(this.selectedReturnSale._id));
+    return this.selectedSaleUnsynced;
+  }
+
+  saleCustomerName(sale: Sale | null): string {
+    const customerId = String(sale?.customerId || '').trim();
+    if (!customerId) {
+      return '';
+    }
+    return String(this.customers.find((customer) => String(customer._id) === customerId)?.name || '');
+  }
+
+  saleBillLabel(sale: Sale | null): string {
+    if (!sale) {
+      return '';
+    }
+    const counter = String(sale.counterBillNo || '').trim();
+    const invoice = String(sale.invoiceNo || '').trim();
+    if (counter && invoice && counter !== invoice) {
+      return `${counter} · ${invoice}`;
+    }
+    return counter || invoice;
   }
 
   get returnablePickerSales(): Sale[] {
     const search = this.returnSaleSearch.trim().toLowerCase();
     const merged = this.mergePickerSales(this.pickerSales, this.localQueuedSales);
     return merged
-      .filter((sale) => this.canReturnSale(sale) || this.isLocalSaleId(sale._id))
       .filter((sale) => ['completed', 'returned'].includes(sale.status))
       .filter((sale) => {
         if (!search) {
           return true;
         }
-        return [sale.invoiceNo, sale._id, sale.paymentStatus, sale.status]
+        return [
+          sale.invoiceNo,
+          sale.counterBillNo,
+          sale._id,
+          sale.clientSaleId,
+          sale.paymentStatus,
+          sale.status,
+          this.saleCustomerName(sale),
+        ]
           .filter(Boolean)
           .some((value) => String(value).toLowerCase().includes(search));
       });
@@ -119,17 +156,17 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
   }
 
   get saleReturnEstimatedTotal(): number {
-    return sumMoney(
-      this.returnLines.map(
-        (line) => Number(line.qty || 0) * Number(line.unitPrice || 0),
-      ),
-    );
+    return sumMoney(this.returnLines.map((line) => this.returnLineValue(line)));
   }
 
   get saleReturnRefundLimit(): number {
     return roundMoney(
       Math.min(this.saleReturnEstimatedTotal, this.selectedReturnRefundCeiling),
     );
+  }
+
+  get returnRefundCeiling(): number {
+    return this.selectedReturnRefundCeiling;
   }
 
   currency(value: unknown): string {
@@ -150,6 +187,52 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
 
   applyDateFilter(): void {
     void this.loadPickerSales();
+  }
+
+  searchBillNumber(): void {
+    const query = this.returnSaleSearch.trim();
+    if (!query || !this.storeId) {
+      return;
+    }
+    const looksLikeBill = /^(POS|SAL)-/i.test(query);
+    if (!looksLikeBill) {
+      return;
+    }
+
+    if (!this.offline.online()) {
+      void this.findCachedSale(query).then((cached) => {
+        if (cached) {
+          this.pickerSales = this.mergePickerSales([cached], this.pickerSales);
+          this.errorMessage = '';
+          return;
+        }
+        this.errorMessage =
+          'No cached bill found for that POS or SAL number. Search again while online.';
+      });
+      return;
+    }
+
+    this.loading = true;
+    this.errorMessage = '';
+    this.backend.getSales({ storeId: this.storeId, invoiceNo: query.toUpperCase(), limit: 5 }).subscribe({
+      next: (result) => {
+        const found = (result.items || []).filter((sale) =>
+          ['completed', 'returned'].includes(String(sale.status)),
+        );
+        this.pickerSales = this.mergePickerSales(found, this.pickerSales);
+        this.loading = false;
+        if (found[0]) {
+          void this.cacheFoundSale(found[0]);
+        }
+        if (!found.length && !this.returnablePickerSales.length) {
+          this.errorMessage = 'No bill found for that POS or SAL number.';
+        }
+      },
+      error: () => {
+        this.loading = false;
+        this.errorMessage = 'Unable to search that bill number.';
+      },
+    });
   }
 
   resetDateFilter(): void {
@@ -196,7 +279,18 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
   }
 
   returnLineValue(line: PharmacySaleReturnLine): number {
-    return roundMoney(Number(line.qty || 0) * Number(line.unitPrice || 0));
+    const soldQty = Number(line.soldQty || 0);
+    const returnQty = Number(line.qty || 0);
+    const alreadyQty = Number(line.alreadyReturnedQty || 0);
+    const lineTotal = roundMoney(line.lineTotal || 0);
+    if (soldQty <= 0 || returnQty <= 0) {
+      return 0;
+    }
+    const alreadyValue = roundMoney((lineTotal * alreadyQty) / soldQty);
+    if (alreadyQty + returnQty >= soldQty) {
+      return roundMoney(Math.max(lineTotal - alreadyValue, 0));
+    }
+    return roundMoney((lineTotal * returnQty) / soldQty);
   }
 
   updateReturnRefundAmount(value: string | number): void {
@@ -228,18 +322,16 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
       return;
     }
 
-    if (this.isSelectedLocalSale) {
-      this.errorMessage =
-        'This bill is still unsynced (OFF). Void the local bill instead of creating a server return.';
-      return;
-    }
-
     const items = this.returnLines
       .filter((line) => line.qty > 0)
       .map((line) => ({
         productId: line.productId,
         qty: Number(line.qty || 0),
         reason: line.reason.trim() || undefined,
+        saleItemIndex: line.saleItemIndex,
+        lotId: optionalMongoId(line.lotId),
+        lotNumber: line.lotNumber || undefined,
+        expiryDate: line.expiryDate || undefined,
       }));
 
     if (!items.length) {
@@ -263,9 +355,10 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
       refundAmount,
       paymentMethod: refundAmount > 0 ? this.returnPaymentMethod : undefined,
       clientReturnId: this.offline.buildClientId(),
+      registerSessionId: this.registerSessionId || undefined,
     };
 
-    if (this.localFirst || !this.offline.online()) {
+    if (this.localFirst || !this.offline.online() || this.isSelectedLocalSale) {
       this.emitQueuedReturn(payload);
       return;
     }
@@ -300,6 +393,8 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     this.completed.emit({
       _id: `local-sales_return-${payload.clientReturnId}`,
       storeId: this.storeId || String(this.selectedReturnSale?.storeId || ''),
+      saleId: this.selectedReturnSale?._id || payload.saleId,
+      customerId: this.selectedReturnSale?.customerId || null,
       returnNo: `OFF-R-${String(payload.clientReturnId).slice(-6).toUpperCase()}`,
       returnDate: payload.returnDate,
       items: payload.items,
@@ -333,6 +428,8 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     this.returnRefundTouched = false;
     this.returnPaymentMethod = 'cash';
     this.selectedReturnRefundCeiling = 0;
+    this.selectedSaleUnsynced = false;
+    this.selectedSaleHasQueuedReturn = false;
   }
 
   private async loadPickerSales(): Promise<void> {
@@ -375,35 +472,73 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     this.loading = true;
     this.errorMessage = '';
     this.selectedReturnSale = null;
+    this.selectedSaleUnsynced = false;
+    this.selectedSaleHasQueuedReturn = false;
     this.returnLines = [];
     this.returnRefundAmount = 0;
     this.returnRefundTouched = false;
     this.selectedReturnRefundCeiling = 0;
 
     if (this.isLocalSaleId(saleId)) {
+      const stillQueued = await this.offline.isSaleStillQueued(saleId);
       const local =
         (this.localQueuedSales || []).find((sale) => sale._id === saleId) || null;
-      if (!local) {
-        this.loading = false;
-        this.errorMessage = 'Local sale not found in the sync queue.';
+      if (stillQueued && local) {
+        const history = await this.returnHistoryForSale(saleId, local);
+        this.selectedSaleUnsynced = true;
+        this.selectedSaleHasQueuedReturn = history.some((item) =>
+          String(item._id || '').startsWith('local-'),
+        );
+        this.applySaleForReturn(local, history);
         return;
       }
-      this.applySaleForReturn(local, []);
+
+      const serverId = await this.offline.getSyncedRemoteId(saleId);
+      if (serverId && serverId !== saleId) {
+        await this.loadSaleForReturn(serverId);
+        return;
+      }
+
+      const mapped = local?.counterBillNo
+        ? await this.offline.findSyncedSaleByCounterBillNo(local.counterBillNo)
+        : null;
+      if (mapped?.serverId) {
+        await this.loadSaleForReturn(mapped.serverId);
+        return;
+      }
+
+      this.loading = false;
+      this.errorMessage = stillQueued
+        ? 'Local sale not found in the sync queue.'
+        : 'This bill is no longer waiting to sync. Search it by POS or SAL number.';
       return;
     }
 
-    // Offline / local-first: use IndexedDB sale + pending return history.
+    // Local-first submit still uses the cached sale. Online history must come from the server
+    // so a previous return is not offered again.
     if (!this.offline.online() || this.localFirst) {
       const cached = await this.findCachedSale(saleId);
       if (cached) {
-        const history = await this.returnHistoryForSale(saleId);
+        if (this.offline.online() && !this.isLocalSaleId(String(cached._id))) {
+          try {
+            const result = await firstValueFrom(
+              this.backend.listSalesReturns({ saleId: cached._id, limit: 100 }),
+            );
+            const history = await this.mergeServerReturnHistory(cached, result.items || []);
+            this.applySaleForReturn(cached, history);
+            return;
+          } catch {
+            // Fall back to cached and pending history if the server history call fails.
+          }
+        }
+        const history = await this.returnHistoryForSale(saleId, cached);
         this.applySaleForReturn(cached, history);
         return;
       }
       if (!this.offline.online()) {
         this.loading = false;
         this.errorMessage =
-          'Invoice not found in offline cache. Search another invoice or open POS while online first.';
+          'Invoice not found. Search the POS or SAL number while online, or open POS once while online.';
         return;
       }
     }
@@ -536,8 +671,10 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
 
     // Merge with prior cache so a date-filtered online fetch does not wipe the month.
     const previous = await this.readReturnableSalesCache(storeId);
-    const merged = this.mergePickerSales(collected, previous).filter((sale) =>
-      this.isSaleWithinReturnWindow(sale),
+    const olderCached = previous.filter((sale) => !this.isSaleWithinReturnWindow(sale));
+    const merged = this.mergePickerSales(
+      collected,
+      [...previous.filter((sale) => this.isSaleWithinReturnWindow(sale)), ...olderCached],
     );
     merged.sort(
       (a, b) =>
@@ -563,6 +700,7 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     if (!id) {
       return null;
     }
+    const needle = id.toLowerCase();
     const fromPicker = this.pickerSales.find((sale) => String(sale._id) === id);
     if (fromPicker) {
       return fromPicker;
@@ -578,24 +716,59 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
       return null;
     }
     const cached = await this.readReturnableSalesCache(storeId);
-    return cached.find((sale) => String(sale._id) === id) || null;
+    return (
+      cached.find((sale) => String(sale._id) === id) ||
+      cached.find((sale) =>
+        [sale.invoiceNo, sale.counterBillNo]
+          .filter(Boolean)
+          .some((value) => String(value).toLowerCase() === needle),
+      ) ||
+      null
+    );
   }
 
-  private async returnHistoryForSale(saleId: string): Promise<SalesReturn[]> {
+  private async mergeServerReturnHistory(
+    sale: Sale,
+    serverHistory: SalesReturn[],
+  ): Promise<SalesReturn[]> {
+    await this.cacheSaleReturnDetail(sale, serverHistory);
+    const pending = await this.pendingReturnsAsHistory(String(sale._id), sale);
+    return this.mergeReturnHistory(serverHistory, pending);
+  }
+
+  private async returnHistoryForSale(saleId: string, sale?: Sale | null): Promise<SalesReturn[]> {
     const cached = await this.offline.readCachedValue<SalesReturn[]>(
       this.saleReturnHistoryCacheKey(saleId),
       [],
     );
-    const pending = await this.pendingReturnsAsHistory(saleId);
+    const pending = await this.pendingReturnsAsHistory(saleId, sale);
     return this.mergeReturnHistory(cached, pending);
   }
 
-  private async pendingReturnsAsHistory(saleId: string): Promise<SalesReturn[]> {
+  private async pendingReturnsAsHistory(saleId: string, sale?: Sale | null): Promise<SalesReturn[]> {
     const entries = await this.offline.getQueuedWork('sales_return');
+    const ids = new Set(
+      [saleId, sale?._id, sale?.counterBillNo, sale?.invoiceNo]
+        .map((value) => String(value || '').trim())
+        .filter(Boolean),
+    );
+    if (String(saleId).startsWith('local-')) {
+      const serverId = await this.offline.getSyncedRemoteId(saleId);
+      if (serverId) {
+        ids.add(serverId);
+      }
+    }
     return entries
       .filter((entry) => {
         const payload = entry.payload as unknown as CreateSalesReturnPayload;
-        return String(payload?.saleId || '') === String(saleId);
+        const payloadSaleId = String(payload?.saleId || '');
+        const metaSaleId = String(entry.meta?.['localSaleId'] || '');
+        const counter = String(entry.meta?.['saleInvoiceNo'] || '').trim().toUpperCase();
+        return (
+          ids.has(payloadSaleId) ||
+          ids.has(metaSaleId) ||
+          (counter && String(sale?.counterBillNo || sale?.invoiceNo || '').toUpperCase() === counter)
+        );
       })
       .map((entry) => {
         const payload = entry.payload as unknown as CreateSalesReturnPayload;
@@ -626,6 +799,15 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     return Array.from(map.values());
   }
 
+  private async cacheFoundSale(sale: Sale): Promise<void> {
+    const storeId = String(sale.storeId || this.storeId || '').trim();
+    if (!storeId || !sale?._id) {
+      return;
+    }
+    const existing = await this.readReturnableSalesCache(storeId);
+    await this.writeReturnableSalesCache(storeId, this.mergePickerSales([sale], existing));
+  }
+
   private async cacheSaleReturnDetail(
     sale: Sale,
     history: SalesReturn[],
@@ -633,8 +815,10 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
     const storeId = String(sale.storeId || this.storeId || '').trim();
     if (storeId && sale?._id) {
       const existing = await this.readReturnableSalesCache(storeId);
-      const merged = this.mergePickerSales([sale], existing).filter((item) =>
-        this.isSaleWithinReturnWindow(item),
+      // Keep a searched old bill even when it sits outside the 30-day offline window.
+      const merged = this.mergePickerSales(
+        [sale],
+        existing.filter((item) => this.isSaleWithinReturnWindow(item) || String(item._id) === String(sale._id)),
       );
       await this.writeReturnableSalesCache(storeId, merged);
     }
@@ -655,32 +839,42 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
         0,
       ),
     );
+    const returnedByLine = allocateReturnedQtyToSaleLines(sale.items || [], history);
     this.returnLines = (sale.items || [])
-      .map((item) => {
+      .map((item, saleItemIndex) => {
         const soldQty = Number(item.qty || 0) || 0;
-        const returnedQty = this.returnedQuantityForSaleItem(item.productId, history);
+        const returnedQty = Number(returnedByLine[saleItemIndex] || 0);
         const maxQty = Math.max(soldQty - returnedQty, 0);
+        const unitPrice = roundMoney(item.unitPrice || 0);
+        const discount = roundMoney(item.discount || 0);
+        const storedTotal = Number(item.total || 0);
+        const lineTotal = roundMoney(
+          storedTotal > 0
+            ? storedTotal
+            : Math.max(roundMoney(soldQty * unitPrice) - discount, 0),
+        );
         return {
           productId: item.productId,
+          saleItemIndex,
+          lotId: item.lotId || null,
+          lotNumber: item.lotNumber || null,
+          expiryDate: item.expiryDate || null,
           name: item.name || 'Product',
           sku: item.sku || '',
           soldQty,
           alreadyReturnedQty: returnedQty,
           maxQty,
           qty: 0,
-          unitPrice: Number(item.unitPrice || 0),
+          unitPrice,
+          lineTotal,
           reason: '',
         };
       })
       .filter((line) => line.maxQty > 0);
     this.loading = false;
-    if (!this.returnLines.length && !this.isLocalSaleId(sale._id)) {
+    if (!this.returnLines.length) {
       this.errorMessage = 'No returnable quantity left on this sale.';
     }
-  }
-
-  private canReturnSale(sale: Sale): boolean {
-    return !this.isLocalSaleId(sale._id);
   }
 
   private isLocalSaleId(id: string | null | undefined): boolean {
@@ -689,24 +883,17 @@ export class PharmacySaleReturnModalComponent implements OnChanges {
 
   private mergePickerSales(remote: Sale[], local: Sale[]): Sale[] {
     const map = new Map<string, Sale>();
+    const keyFor = (sale: Sale) => {
+      const counter = String(sale.counterBillNo || '').trim().toUpperCase();
+      return counter ? `bill:${counter}` : `id:${sale._id}`;
+    };
+    // Server rows come last so a synced bill replaces the local copy of the same POS number.
     [...local, ...remote].forEach((sale) => {
       if (sale?._id) {
-        map.set(String(sale._id), sale);
+        map.set(keyFor(sale), sale);
       }
     });
     return Array.from(map.values());
-  }
-
-  private returnedQuantityForSaleItem(
-    productId: string,
-    returns: SalesReturn[],
-  ): number {
-    return returns.reduce((sum, salesReturn) => {
-      const returned = (salesReturn.items || [])
-        .filter((item) => item.productId === productId)
-        .reduce((itemSum, item) => itemSum + Number(item.qty || 0), 0);
-      return sum + returned;
-    }, 0);
   }
 
   private syncReturnRefundFromLines(): void {

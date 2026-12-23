@@ -67,6 +67,7 @@ import {
   pharmacyExpiryLabel,
 } from '../pharmacy-expiry.util';
 import { formatDateShort } from '../pharmacy-admin.utils';
+import { optionalMongoId } from '../../../shared/utils/pharmacy-return-lines.util';
 
 const POS_CATALOG_PAGE_SIZE = 500;
 const POS_CATALOG_MAX_PAGES = 40;
@@ -333,6 +334,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   productsLoading = false;
   prescriptionLoading = false;
   saleSaving = false;
+  /** Blocks a second Confirm until the current bill is queued and print has started. */
+  checkoutInFlight = false;
   saleInvoiceNo = '';
   registerSession: RegisterSession | null = null;
   registerOpened = false;
@@ -472,6 +475,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     this.loadShortcutBindings();
     this.loadCustomers();
     this.loadPatients();
+    void this.seedStoreBillSequence();
     this.keyboardUnregister = this.keyboard.register({
       id: 'pharmacy-pos',
       onKeydown: (event) => {
@@ -834,13 +838,17 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   get subtotal(): number {
-    return this.billLines.reduce((sum, line) => sum + this.lineTotal(line), 0);
+    return this.roundMoney(
+      this.billLines.reduce((sum, line) => sum + this.lineTotal(line), 0),
+    );
   }
 
   get totalDiscount(): number {
-    return this.billLines.reduce(
-      (sum, line) => sum + Number(line.discount || 0),
-      0,
+    return this.roundMoney(
+      this.billLines.reduce(
+        (sum, line) => sum + this.roundMoney(line.discount || 0),
+        0,
+      ),
     );
   }
 
@@ -907,6 +915,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       this.registerOpened &&
       !this.registerClosed &&
       !this.consultationFeeCollecting &&
+      !this.checkoutInFlight &&
       this.billLines.some((line) => line.billQty > 0) &&
       !!this.currentStoreId()
     );
@@ -942,7 +951,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const opening = Number(this.registerSession?.openingAmount || 0) || 0;
     const cashSales = Number(summary?.cashSales || 0) || 0;
     const cashExpenses = Number(summary?.cashExpenses || 0) || 0;
-    return opening + cashSales - cashExpenses;
+    const cashRefunds = Number(summary?.cashRefunds || 0) || 0;
+    return opening + cashSales - cashExpenses - cashRefunds;
   }
 
   get changeDueAmount(): number {
@@ -1506,6 +1516,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
           this.registerOpened = this.registerSession?.status === 'open';
           this.registerClosed = false;
           this.openRegisterModalOpen = false;
+          void this.offline.cacheValue(
+            this.registerCacheKey(storeId),
+            this.registerSession,
+          );
           this.loadRecentSales();
           this.showPosMessage(
             `Register opened with ${this.formatCurrency(this.registerSession?.openingAmount || this.openingAmount || 0)}.`,
@@ -1577,8 +1591,16 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       (entry) => String(entry.meta?.['storeId'] || '') === storeId || !entry.meta?.['storeId'],
     );
     if (queuedSales.length > 0 || queuedReturns.length > 0) {
+      const failedBills = queuedSales
+        .filter((entry) => entry.status === 'failed')
+        .map((entry) => {
+          const payload = entry.payload as unknown as CreateSalePayload;
+          return `${payload.counterBillNo || entry.localId || entry.id}${entry.error ? ` (${entry.error})` : ''}`;
+        });
       this.toastr.error(
-        'Sync queued offline POS sales/returns before closing register.',
+        failedBills.length
+          ? `Sync failed for ${failedBills.join(', ')}. Fix or void those bills before closing register.`
+          : 'Sync queued offline POS sales/returns before closing register.',
       );
       void this.syncOfflineWork(false);
       return;
@@ -2385,18 +2407,18 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     if (this.paymentMethod !== 'bank') {
       this.paymentBankName = '';
+    }
+    if (!['bank', 'check', 'online', 'wallet'].includes(this.paymentMethod)) {
       this.paymentTransactionId = '';
     }
 
-    if (Number(this.paidAmount || 0) <= 0) {
-      this.paidAmountTouched = false;
-      this.paidAmount = this.payableAmount;
-    }
+    this.paidAmountTouched = false;
+    this.paidAmount = this.payableAmount;
 
     if (this.paymentMethod === 'cash') {
-      this.cashReceivedAmount = String(
-        Math.max(Number(this.cashReceivedAmount || 0), Number(this.paidAmount || 0)),
-      );
+      if (!this.cashReceivedTouched) {
+        this.cashReceivedAmount = this.amountToCollect.toFixed(2);
+      }
     } else {
       this.cashReceivedAmount = this.paidAmount;
       this.cashReceivedTouched = false;
@@ -2439,8 +2461,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onCashReceivedAmountChange(value: string): void {
-    const normalized = Math.max(Number(value || 0), Number(this.paidAmount || 0), 0);
-    this.cashReceivedAmount = String(normalized);
+    const normalized = Math.max(Number(value || 0), 0);
+    this.cashReceivedAmount = String(Number.isFinite(normalized) ? normalized : 0);
     this.cashReceivedTouched = true;
   }
 
@@ -2550,11 +2572,34 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     );
   }
 
+  saleBillLabel(sale: Sale): string {
+    const counter = String(sale.counterBillNo || '').trim();
+    const invoice = String(sale.invoiceNo || '').trim();
+    if (counter && invoice && counter !== invoice) {
+      return `${counter} · ${invoice}`;
+    }
+    return counter || invoice;
+  }
+
   onSaleReturnCompleted(salesReturn: SalesReturn): void {
     this.closeSaleHistory();
     void this.refreshPendingStockDeltas();
     this.refreshLocalStockAfterTransaction();
     this.loadRecentSales();
+    const returnedSale = this.recentSales.find(
+      (sale) => String(sale._id) === String(salesReturn.saleId || ''),
+    );
+    const creditCustomerId = returnedSale?.customerId || salesReturn.customerId;
+    const unpaidCredit =
+      returnedSale != null
+        ? Number(returnedSale.paidAmount || 0) <= 0
+        : Number(salesReturn.refundAmount || 0) <= 0;
+    if (creditCustomerId && unpaidCredit) {
+      this.adjustLocalCustomerCredit(creditCustomerId, -Number(salesReturn.total || 0));
+    }
+    if (this.offline.online() && creditCustomerId) {
+      this.refreshSelectedCustomerCredit();
+    }
     this.showPosMessage(
       `Sales return ${salesReturn.returnNo || salesReturn._id} completed successfully.`,
       'success',
@@ -2802,17 +2847,25 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.heldSalesLoading = true;
-    this.backend
-      .listHeldSales({ limit: 20, storeId })
-      .pipe(finalize(() => (this.heldSalesLoading = false)))
-      .subscribe({
-        next: (result) => {
-          this.heldSales = result.items || [];
-        },
-        error: () => {
-          this.heldSales = [];
-        },
-      });
+    void this.readLocalHeldSales(storeId).then((localHolds) => {
+      if (!this.offline.online()) {
+        this.heldSales = localHolds;
+        this.heldSalesLoading = false;
+        return;
+      }
+
+      this.backend
+        .listHeldSales({ limit: 20, storeId })
+        .pipe(finalize(() => (this.heldSalesLoading = false)))
+        .subscribe({
+          next: (result) => {
+            this.heldSales = [...localHolds, ...(result.items || [])];
+          },
+          error: () => {
+            this.heldSales = localHolds;
+          },
+        });
+    });
   }
 
   saleItemsSummary(sale: Sale): string {
@@ -3289,12 +3342,11 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   lineTotal(line: PharmacyBillLine): number {
+    const lineSubtotal = this.roundMoney(
+      Number(line.billQty || 0) * Number(line.unitPrice || 0),
+    );
     return this.roundMoney(
-      Math.max(
-        Number(line.billQty || 0) * Number(line.unitPrice || 0) -
-          Number(line.discount || 0),
-        0,
-      ),
+      Math.max(lineSubtotal - this.roundMoney(line.discount || 0), 0),
     );
   }
 
@@ -3371,10 +3423,11 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    const requestedValue = this.normalizeHalfStepValue(value);
+    const requestedValue = this.normalizeDiscountInput(value, this.lineDiscountType(index));
     const maxAllowedValue = this.lineDiscountMaxValue(index);
-    line.discountInput = this.normalizeHalfStepValue(
+    line.discountInput = this.normalizeDiscountInput(
       Math.min(requestedValue, maxAllowedValue),
+      this.lineDiscountType(index),
     );
     this.syncLineDiscount(line);
     this.refreshPaidAmount();
@@ -3409,7 +3462,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private applyPercentDiscount(percent: number): void {
-    const requestedPercent = this.normalizeHalfStepValue(percent);
+    const requestedPercent = this.normalizeDiscountInput(percent, 'percentage');
     let appliedCount = 0;
 
     this.billLines.forEach((line, index) => {
@@ -3421,17 +3474,20 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       }
 
       if (line.discountType === 'percentage') {
-        line.discountInput = this.normalizeHalfStepValue(
+        line.discountInput = this.normalizeDiscountInput(
           Math.min(requestedPercent, this.lineMaxDiscountPercent(index)),
+          'percentage',
         );
       } else {
-        const lineSubtotal =
-          Number(line.billQty || 0) * Number(line.unitPrice || 0);
-        const requestedAmount = Number(
-          ((lineSubtotal * requestedPercent) / 100).toFixed(2),
+        const lineSubtotal = this.roundMoney(
+          Number(line.billQty || 0) * Number(line.unitPrice || 0),
         );
-        line.discountInput = this.normalizeHalfStepValue(
+        const requestedAmount = this.roundMoney(
+          (lineSubtotal * requestedPercent) / 100,
+        );
+        line.discountInput = this.normalizeDiscountInput(
           Math.min(requestedAmount, this.lineMaxDiscountAmount(index)),
+          'amount',
         );
       }
 
@@ -3453,11 +3509,18 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   confirmBilling(): void {
+    if (this.checkoutInFlight) {
+      return;
+    }
+
     if (!this.canCreateSale) {
       return;
     }
 
+    this.checkoutInFlight = true;
+
     if (!this.registerSession || this.registerSession.status !== 'open') {
+      this.checkoutInFlight = false;
       this.showPosMessage(
         'Open the register with opening balance before checkout.',
         'warning',
@@ -3467,6 +3530,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
 
     const storeId = this.currentStoreId();
     if (!storeId) {
+      this.checkoutInFlight = false;
       this.toastr.error('No pharmacy store is selected.');
       return;
     }
@@ -3477,9 +3541,9 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         const namedBatch = Boolean(String(line.lotNumber || '').trim());
         return {
           productId: line.product._id,
-          qty: line.billQty,
-          unitPrice: Number(line.unitPrice || 0),
-          discount: Number(line.discount || 0),
+          qty: this.roundMoney(line.billQty),
+          unitPrice: this.roundMoney(line.unitPrice || 0),
+          discount: this.roundMoney(line.discount || 0),
           tax: 0,
           ...(namedBatch
             ? {
@@ -3492,12 +3556,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       });
 
     if (saleItems.length === 0) {
+      this.checkoutInFlight = false;
       this.toastr.error('No available medicine is selected for billing.');
       return;
     }
 
     if (this.settlementMode === 'ENCOUNTER') {
       if (!this.selectedPatientId || !this.selectedEncounterId) {
+        this.checkoutInFlight = false;
         this.toastr.error(
           'No open encounter exists for this patient. Use Counter Sale or create/open the appropriate clinical encounter first.',
         );
@@ -3510,16 +3576,21 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.settlementMode !== 'ENCOUNTER' && this.paymentMethod !== 'credit') {
       this.paidAmount = this.payableAmount;
       this.paidAmountTouched = false;
-      if (this.paymentMethod === 'cash') {
-        this.cashReceivedAmount = String(
-          Math.max(
-            Number(this.cashReceivedAmount || 0),
-            Number(this.payableAmount || 0),
-          ),
-        );
-      } else {
+      if (this.paymentMethod !== 'cash') {
         this.cashReceivedAmount = this.paidAmount;
       }
+    }
+
+    if (
+      this.settlementMode !== 'ENCOUNTER' &&
+      this.paymentMethod === 'cash' &&
+      this.roundMoney(this.cashReceivedAmount) < this.roundMoney(this.amountToCollect)
+    ) {
+      this.checkoutInFlight = false;
+      this.toastr.error(
+        `Cash received is short by ${this.formatCurrency(this.roundMoney(this.amountToCollect) - this.roundMoney(this.cashReceivedAmount))}.`,
+      );
+      return;
     }
 
     // Paid must never exceed the bill total by float noise (sale rejected).
@@ -3537,6 +3608,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         Number(this.payableAmount || 0),
       );
       if (creditError) {
+        this.checkoutInFlight = false;
         this.toastr.error(creditError);
         return;
       }
@@ -3553,6 +3625,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (isPaidCounterSale && this.paymentMethod === 'card') {
       const last4 = String(this.paymentCardLast4 || '').replace(/\D/g, '');
       if (!/^\d{4}$/.test(last4)) {
+        this.checkoutInFlight = false;
         this.toastr.error('Enter the last 4 digits of the card.');
         return;
       }
@@ -3563,10 +3636,12 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       bankName = String(this.paymentBankName || '').trim();
       paymentReferenceNo = String(this.paymentTransactionId || '').trim();
       if (bankName.length < 2) {
+        this.checkoutInFlight = false;
         this.toastr.error('Enter the bank name.');
         return;
       }
       if (paymentReferenceNo.length < 2) {
+        this.checkoutInFlight = false;
         this.toastr.error('Enter the bank transaction ID.');
         return;
       }
@@ -3575,7 +3650,20 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (isPaidCounterSale && this.paymentMethod === 'check') {
       paymentReferenceNo = String(this.paymentTransactionId || '').trim();
       if (paymentReferenceNo.length < 2) {
+        this.checkoutInFlight = false;
         this.toastr.error('Enter the check / reference number.');
+        return;
+      }
+    }
+
+    if (
+      isPaidCounterSale &&
+      (this.paymentMethod === 'online' || this.paymentMethod === 'wallet')
+    ) {
+      paymentReferenceNo = String(this.paymentTransactionId || '').trim();
+      if (paymentReferenceNo.length < 2) {
+        this.checkoutInFlight = false;
+        this.toastr.error('Enter the transaction ID.');
         return;
       }
     }
@@ -3627,6 +3715,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     void this.completeSaleLocalFirst(payload, {
       shouldCollectFeeAfterSale,
       dispenseSlipBase,
+    }).finally(() => {
+      this.checkoutInFlight = false;
     });
   }
 
@@ -3656,6 +3746,11 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         : 'Held pharmacy POS bill',
     };
 
+    if (!this.offline.online()) {
+      void this.saveLocalHeldSale(payload);
+      return;
+    }
+
     this.saleSaving = true;
     this.backend
       .createHeldSale(payload)
@@ -3671,12 +3766,37 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
           );
         },
         error: (err) => {
+          if (this.offline.shouldQueue(err)) {
+            void this.saveLocalHeldSale(payload);
+            return;
+          }
           this.toastr.error(err?.error?.message || 'Unable to hold pharmacy sale.');
         },
       });
   }
 
   resumeHeldSale(heldSale: HeldSale): void {
+    if (this.isLocalHeldSale(heldSale._id)) {
+      this.applyRestoredSalePayload({
+        heldSale,
+        salePayload: {
+          storeId: heldSale.storeId,
+          customerId: heldSale.customerId || undefined,
+          saleDate: new Date().toISOString(),
+          items: heldSale.items,
+        },
+      });
+      void this.deleteLocalHeldSale(heldSale._id);
+      this.closeSaleHistory();
+      this.showPosMessage('Held sale loaded back into the cart.', 'success');
+      return;
+    }
+
+    if (!this.offline.online()) {
+      this.toastr.error('This held bill is on the server. Resume it when internet is back.');
+      return;
+    }
+
     this.backend.restoreHeldSale(heldSale._id).subscribe({
       next: (response) => {
         this.applyRestoredSalePayload(response);
@@ -3695,6 +3815,18 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   deleteHeldSale(heldSale: HeldSale): void {
+    if (this.isLocalHeldSale(heldSale._id)) {
+      void this.deleteLocalHeldSale(heldSale._id).then(() => {
+        this.showPosMessage('Held sale deleted successfully.', 'success');
+      });
+      return;
+    }
+
+    if (!this.offline.online()) {
+      this.toastr.error('This held bill is on the server. Delete it when internet is back.');
+      return;
+    }
+
     this.backend.deleteHeldSale(heldSale._id).subscribe({
       next: () => {
         this.heldSales = this.heldSales.filter((item) => item._id !== heldSale._id);
@@ -3736,7 +3868,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   canReturnSale(sale: Sale): boolean {
-    return !String(sale._id || '').startsWith('local-');
+    return ['completed', 'returned'].includes(String(sale.status || 'completed'));
   }
 
   doctorName(): string {
@@ -3881,10 +4013,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         sum + Number(line.billQty || 0) * Number(line.unitPrice || 0),
       0,
     );
-    const paidAmount = Number(this.paidAmount || this.subtotal || 0);
+    const paidAmount = this.roundMoney(this.paidAmount || this.subtotal || 0);
     const cashReceived =
       this.paymentMethod === 'cash'
-        ? Math.max(Number(this.cashReceivedAmount || paidAmount), paidAmount)
+        ? this.roundMoney(Math.max(Number(this.cashReceivedAmount || paidAmount), paidAmount))
         : paidAmount;
 
     return {
@@ -3919,7 +4051,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
           discount: Number(line.discount || 0),
           total: this.lineTotal(line),
         })),
-      subtotal: rawSubtotal,
+      subtotal: this.roundMoney(rawSubtotal),
       discount: this.totalDiscount,
       total: this.subtotal,
       paidAmount,
@@ -3942,9 +4074,9 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         const namedBatch = Boolean(String(line.lotNumber || '').trim());
         return {
           productId: line.product._id,
-          qty: line.billQty,
-          unitPrice: line.unitPrice,
-          discount: Number(line.discount || 0),
+          qty: this.roundMoney(line.billQty),
+          unitPrice: this.roundMoney(line.unitPrice || 0),
+          discount: this.roundMoney(line.discount || 0),
           tax: 0,
           ...(namedBatch
             ? {
@@ -3962,7 +4094,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const paidAmount = Number(sale.paidAmount || 0);
 
     return {
-      reference: sale.invoiceNo || sale._id,
+      reference: sale.counterBillNo || sale.invoiceNo || sale._id,
       saleDate: sale.saleDate || sale.createdAt || new Date().toISOString(),
       companyName: this.companyProfile?.name || 'Hisaar360 Pharmacy',
       companyAddress: this.currentCompanyAddress(),
@@ -4386,6 +4518,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     if (result.syncedCount > 0) {
       this.loadRecentSales();
+      this.loadCustomers();
       if (showToast) {
         this.toastr.success(`${result.syncedCount} offline item(s) synced. Stock updated.`);
       }
@@ -4473,6 +4606,12 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     this.registerOpened = this.registerSession?.status === 'open';
     this.registerClosed = this.registerSession?.status === 'closed';
     this.openRegisterModalOpen = !this.registerOpened;
+    if (!this.registerSession && !this.offline.online()) {
+      this.showPosMessage(
+        'Open the register once while online. After that this PC can keep selling offline.',
+        'warning',
+      );
+    }
     if (this.registerSession?.status === 'open') {
       this.openingAmount = Number(this.registerSession.openingAmount || 0);
     }
@@ -4504,32 +4643,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   ): Promise<void> {
     const queued = await this.queueOfflineSale(payload);
 
-    let printedInvoiceNo = queued.invoiceNo;
-    if (this.offline.online()) {
-      const sync = await this.syncQueuedSaleForPrint(queued.localId);
-      if (sync.invoiceNo) {
-        printedInvoiceNo = sync.invoiceNo;
-      }
-      if (sync.error) {
-        this.toastr.error(`Sale saved on this counter, but sync failed: ${sync.error}`);
-      }
-    }
-
-    queued.receipt.reference = printedInvoiceNo;
-    if (printedInvoiceNo !== queued.invoiceNo) {
-      queued.receipt.note = this.prescription
-        ? `Prescription ${this.prescription._id}.`
-        : '';
-      this.recentSales = this.recentSales.map((sale) =>
-        sale._id === queued.localId ? { ...sale, invoiceNo: printedInvoiceNo } : sale,
-      );
-    }
-    this.saleInvoiceNo = printedInvoiceNo;
+    // Print immediately. The POS bill number stays the same after sync.
+    this.saleInvoiceNo = queued.invoiceNo;
     this.openReceiptPrintWindow(queued.receipt);
+    this.checkoutInFlight = false;
     this.showPosMessage(
       this.offline.online()
-        ? `Sale saved: ${printedInvoiceNo}${printedInvoiceNo === queued.invoiceNo ? ' (sync pending)' : ''}`
-        : `Sale saved offline: ${printedInvoiceNo}`,
+        ? `Sale saved: ${queued.invoiceNo}`
+        : `Sale saved offline: ${queued.invoiceNo}`,
       'success',
     );
 
@@ -4552,7 +4673,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       }, 1300);
     };
 
-    if (options?.shouldCollectFeeAfterSale && this.offline.online()) {
+    if (options?.shouldCollectFeeAfterSale) {
       const collected = await this.collectLinkedAppointmentFee(false);
       printFollowUpSlip(collected);
     } else {
@@ -4564,21 +4685,15 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  private async syncQueuedSaleForPrint(localId: string) {
-    const timeout = new Promise<{
-      synced: boolean;
-      invoiceNo: string | null;
-      error: string | null;
-    }>((resolve) => {
-      window.setTimeout(
-        () => resolve({ synced: false, invoiceNo: null, error: null }),
-        6000,
-      );
-    });
+  private async seedStoreBillSequence(storeId = this.currentStoreId()): Promise<void> {
+    if (!storeId || !this.offline.online()) {
+      return;
+    }
     try {
-      return await Promise.race([this.offline.syncQueuedSale(localId), timeout]);
+      const result = await firstValueFrom(this.backend.getMaxCounterBillSeq(storeId));
+      await this.offline.seedCounterBillSeq(storeId, Number(result?.maxSeq || 0));
     } catch {
-      return { synced: false, invoiceNo: null, error: null };
+      // Offline or slow net must not block the next bill number on this PC.
     }
   }
 
@@ -4589,12 +4704,13 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const localId = this.offline.buildLocalId('sale');
     const clientSaleId = payload.clientSaleId || this.offline.buildClientId();
     const idempotencyKey = this.offline.buildIdempotencyKey(clientSaleId);
-    payload = { ...payload, clientSaleId };
-    const invoiceNo = `OFF-${localId.slice(-6).toUpperCase()}`;
+    const counterBillNo = await this.offline.nextCounterBillNo(payload.storeId);
+    payload = { ...payload, clientSaleId, counterBillNo };
+    const invoiceNo = counterBillNo;
     const receipt = {
       ...this.buildReceiptFromCurrentCart(),
       reference: invoiceNo,
-      note: `${this.prescription ? `Prescription ${this.prescription._id}. ` : ''}Saved locally — syncing when online`,
+      note: this.prescription ? `Prescription ${this.prescription._id}.` : '',
     };
     const sale = this.buildLocalSale(localId, invoiceNo, payload, receipt);
 
@@ -4607,6 +4723,14 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       idempotencyKey,
       meta: { sale, receipt, storeId: payload.storeId },
     });
+
+    if (
+      payload.settlementMode !== 'ENCOUNTER' &&
+      Number(payload.paidAmount || 0) <= 0 &&
+      payload.customerId
+    ) {
+      this.adjustLocalCustomerCredit(payload.customerId, Number(receipt.total || 0));
+    }
 
     this.recentSales = this.mergeSales([sale, ...this.recentSales]);
     this.saleInvoiceNo = invoiceNo;
@@ -4631,8 +4755,44 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       (item) => item.id === localSaleId || item.localId === localSaleId,
     );
     if (!entry) {
-      this.toastr.error('Local sale not found in the sync queue.');
+      const serverId = await this.offline.getSyncedRemoteId(localSaleId);
+      this.toastr.error(
+        serverId && serverId !== localSaleId
+          ? 'This bill is already synced. Use Return Sale instead of void.'
+          : 'Local sale not found in the sync queue.',
+      );
       return false;
+    }
+
+    const queuedReturns = await this.offline.getQueuedWork('sales_return');
+    const hasQueuedReturn = queuedReturns.some((salesReturn) => {
+      const saleId = String(
+        (salesReturn.payload as unknown as { saleId?: string })?.saleId || '',
+      );
+      const localSaleId = String(salesReturn.meta?.['localSaleId'] || '');
+      return (
+        saleId === entry.id ||
+        saleId === entry.localId ||
+        localSaleId === entry.id ||
+        localSaleId === entry.localId
+      );
+    });
+    if (hasQueuedReturn) {
+      this.toastr.error('This bill already has a queued return. Sync or finish that return before voiding the bill.');
+      return false;
+    }
+
+    const voidPayload = entry.payload as unknown as CreateSalePayload;
+    const voidSale = entry.meta?.['sale'] as Sale | undefined;
+    if (
+      voidPayload.settlementMode !== 'ENCOUNTER' &&
+      Number(voidPayload.paidAmount || 0) <= 0 &&
+      voidPayload.customerId
+    ) {
+      this.adjustLocalCustomerCredit(
+        voidPayload.customerId,
+        -Number(voidSale?.total || 0),
+      );
     }
 
     await this.offline.removeQueuedWork(entry.id);
@@ -4652,7 +4812,29 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const localId = this.offline.buildLocalId('sales_return');
     const clientReturnId = payload.clientReturnId || this.offline.buildClientId();
     const idempotencyKey = this.offline.buildIdempotencyKey(clientReturnId);
-    const nextPayload = { ...payload, clientReturnId };
+    const localSaleId = String(payload.saleId || '');
+    const mappedSaleId = localSaleId.startsWith('local-')
+      ? await this.offline.getSyncedRemoteId(localSaleId)
+      : localSaleId;
+    const saleForLots = await this.saleForReturnLots(localSaleId, mappedSaleId || localSaleId);
+    const nextPayload = {
+      ...payload,
+      clientReturnId,
+      saleId: mappedSaleId || localSaleId,
+      items: (payload.items || []).map((item) => {
+        const line =
+          item.saleItemIndex != null
+            ? saleForLots?.items?.[Number(item.saleItemIndex)]
+            : undefined;
+        return {
+          ...item,
+          lotId: optionalMongoId(item.lotId || line?.lotId),
+          lotNumber: item.lotNumber || line?.lotNumber || undefined,
+          expiryDate: item.expiryDate || line?.expiryDate || undefined,
+        };
+      }),
+    };
+    const lotByProduct = await this.lotIdsForSaleReturn(localSaleId, mappedSaleId || localSaleId);
 
     await this.offline.enqueueWork({
       id: localId,
@@ -4664,6 +4846,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       meta: {
         storeId: meta?.storeId || this.currentStoreId(),
         saleInvoiceNo: meta?.saleInvoiceNo || '',
+        localSaleId,
+        lotByProduct,
       },
     });
 
@@ -4673,6 +4857,35 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.offline.online()) {
       void this.syncOfflineWork(false);
     }
+  }
+
+  private async saleForReturnLots(
+    localSaleId: string,
+    saleId: string,
+  ): Promise<Sale | undefined> {
+    const queued = (await this.offline.getQueuedWork('sale')).find(
+      (entry) => entry.id === localSaleId || entry.localId === localSaleId || entry.id === saleId,
+    );
+    return (
+      (queued?.meta?.['sale'] as Sale | undefined) ||
+      this.recentSales.find((item) => item._id === localSaleId || item._id === saleId)
+    );
+  }
+
+  private async lotIdsForSaleReturn(
+    localSaleId: string,
+    saleId: string,
+  ): Promise<Record<string, string>> {
+    const sale = await this.saleForReturnLots(localSaleId, saleId);
+    const lotByProduct: Record<string, string> = {};
+    for (const item of sale?.items || []) {
+      const productId = String(item.productId || '');
+      const lotId = String(item.lotId || '').trim();
+      if (productId && lotId) {
+        lotByProduct[productId] = lotId;
+      }
+    }
+    return lotByProduct;
   }
 
   private buildLocalSale(
@@ -4687,6 +4900,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       customerId: payload.customerId || null,
       registerSessionId: payload.registerSessionId || null,
       invoiceNo,
+      counterBillNo: payload.counterBillNo || invoiceNo,
+      clientSaleId: payload.clientSaleId || null,
       saleDate: payload.saleDate,
       items: payload.items.map((item, index) => ({
         ...item,
@@ -4721,31 +4936,38 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
   private saleFromQueuedWork(entry: MooliQueuedWork): Sale {
     const metaSale = entry.meta?.['sale'] as Sale | undefined;
     if (metaSale) {
-      return metaSale;
+      return {
+        ...metaSale,
+        syncError: entry.status === 'failed' ? entry.error || 'Sync failed' : null,
+      };
     }
 
     const payload = entry.payload as unknown as CreateSalePayload;
     const localId = entry.localId || entry.id;
-    const invoiceNo = `OFF-${localId.slice(-6).toUpperCase()}`;
+    const invoiceNo = payload.counterBillNo || `OFF-${localId.slice(-6).toUpperCase()}`;
 
-    const total = payload.items.reduce((sum, item) => {
-      const qty = Number(item.qty || 0) || 0;
-      const unitPrice = Number(item.unitPrice || 0) || 0;
-      const discount = Number(item.discount || 0) || 0;
-      const tax = Number(item.tax || 0) || 0;
-      return sum + qty * unitPrice - discount + tax;
-    }, 0);
-    const paidAmount = Number(payload.paidAmount || 0) || 0;
+    const total = this.roundMoney(
+      payload.items.reduce((sum, item) => {
+        const qty = Number(item.qty || 0) || 0;
+        const unitPrice = this.roundMoney(item.unitPrice || 0);
+        const discount = this.roundMoney(item.discount || 0);
+        const tax = this.roundMoney(item.tax || 0);
+        return sum + Math.max(this.roundMoney(qty * unitPrice) - discount + tax, 0);
+      }, 0),
+    );
+    const paidAmount = this.roundMoney(payload.paidAmount || 0);
 
-      return {
-        _id: localId,
-        storeId: payload.storeId,
-        customerId: payload.customerId || null,
-        registerSessionId: payload.registerSessionId || null,
+    return {
+      _id: localId,
+      storeId: payload.storeId,
+      customerId: payload.customerId || null,
+      registerSessionId: payload.registerSessionId || null,
       invoiceNo,
+      counterBillNo: payload.counterBillNo || invoiceNo,
+      clientSaleId: payload.clientSaleId || null,
       saleDate: payload.saleDate,
       items: payload.items,
-      subtotal: '0',
+      subtotal: String(total),
       discount: '0',
       tax: '0',
       total: String(total),
@@ -4756,12 +4978,29 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       note: payload.note || 'Offline pharmacy POS bill',
       createdAt: entry.createdAt,
       updatedAt: entry.createdAt,
-      };
+      syncError: entry.status === 'failed' ? entry.error || 'Sync failed' : null,
+    };
+  }
+
+  private customersCacheKey(): string {
+    return this.offline.cacheKey('pos-customers');
+  }
+
+  private async restoreCachedCustomers(): Promise<void> {
+    const cached = await this.offline.readCachedValue<Customer[]>(this.customersCacheKey(), []);
+    if (cached.length && !this.customers.length) {
+      this.customers = cached;
+    }
   }
 
   private loadCustomers(): void {
     if (!this.backend.hasPermission('customers.read')) {
       this.customers = [];
+      return;
+    }
+
+    void this.restoreCachedCustomers();
+    if (!this.offline.online()) {
       return;
     }
 
@@ -4779,6 +5018,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
           }
         }
         this.customers = list;
+        void this.offline.cacheValue(this.customersCacheKey(), list);
         if (selectedId) {
           this.selectedCustomerId = selectedId;
           this.refreshSelectedCustomerCredit();
@@ -4788,9 +5028,26 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
         }
       },
       error: () => {
-        this.customers = [];
+        void this.restoreCachedCustomers();
       },
     });
+  }
+
+  private adjustLocalCustomerCredit(customerId: string | null | undefined, delta: number): void {
+    const id = String(customerId || '').trim();
+    if (!id || !delta) {
+      return;
+    }
+    const customer = this.customers.find((item) => String(item._id) === id);
+    if (!customer) {
+      return;
+    }
+    const outstanding = Math.max(Number(customer.outstandingBalance || 0) + delta, 0);
+    const limit = Number(customer.creditLimit || 0);
+    customer.outstandingBalance = outstanding;
+    customer.availableCredit = Math.max(limit - outstanding, 0);
+    this.customers = [...this.customers];
+    void this.offline.cacheValue(this.customersCacheKey(), this.customers);
   }
 
   get canCreateCustomer(): boolean {
@@ -5129,6 +5386,11 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const method =
       this.paymentMethod === 'credit' ? 'cash' : this.paymentMethod || 'cash';
 
+    if (!this.offline.online()) {
+      await this.queueConsultationFee(appointmentId, method, feeAmount);
+      return null;
+    }
+
     this.consultationFeeCollecting = true;
     try {
       await firstValueFrom(
@@ -5163,6 +5425,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       this.refreshPaidAmount();
       return feeAmount;
     } catch (err: unknown) {
+      if (this.offline.shouldQueue(err)) {
+        await this.queueConsultationFee(appointmentId, method, feeAmount);
+        return null;
+      }
       const message =
         (err as { error?: { message?: string } })?.error?.message ||
         'Unable to collect consultation fee.';
@@ -5171,6 +5437,98 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     } finally {
       this.consultationFeeCollecting = false;
     }
+  }
+
+  private async queueConsultationFee(
+    appointmentId: string,
+    method: string,
+    feeAmount: number,
+  ): Promise<void> {
+    const existing = await this.offline.getQueuedWork('appointment_fee');
+    const alreadyQueued = existing.some(
+      (entry) =>
+        String((entry.payload as { appointmentId?: string })?.appointmentId || entry.targetId || '') ===
+        appointmentId,
+    );
+    if (alreadyQueued) {
+      return;
+    }
+    const localId = this.offline.buildLocalId('appointment_fee');
+    await this.offline.enqueueWork({
+      id: localId,
+      entity: 'appointment_fee',
+      operation: 'create',
+      localId,
+      targetId: appointmentId,
+      payload: {
+        appointmentId,
+        method,
+        collectedByChannel: 'pharmacy',
+        feeAmount,
+      },
+      idempotencyKey: this.offline.buildIdempotencyKey(`fee-${appointmentId}`),
+    });
+    this.showPosMessage(
+      `Consultation fee ${this.formatCurrency(feeAmount)} is due and will collect when internet returns.`,
+      'warning',
+    );
+  }
+
+  private heldSalesCacheKey(storeId: string): string {
+    return this.offline.cacheKey('pos-held-sales', storeId || 'store');
+  }
+
+  private isLocalHeldSale(id: string): boolean {
+    return String(id || '').startsWith('local-held-');
+  }
+
+  private async readLocalHeldSales(storeId: string): Promise<HeldSale[]> {
+    return this.offline.readCachedValue<HeldSale[]>(this.heldSalesCacheKey(storeId), []);
+  }
+
+  private async saveLocalHeldSale(payload: CreateHeldSalePayload): Promise<void> {
+    const storeId = payload.storeId;
+    const localId = `local-held-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const subtotal = this.roundMoney(
+      payload.items.reduce((sum, item) => {
+        const qty = Number(item.qty || 0) || 0;
+        const unitPrice = this.roundMoney(item.unitPrice || 0);
+        const discount = this.roundMoney(item.discount || 0);
+        return sum + Math.max(this.roundMoney(qty * unitPrice) - discount, 0);
+      }, 0),
+    );
+    const heldSale: HeldSale = {
+      _id: localId,
+      storeId,
+      customerId: payload.customerId || null,
+      holdNo: `HOLD-${localId.slice(-6).toUpperCase()}`,
+      items: payload.items,
+      subtotal: String(subtotal),
+      discount: '0',
+      tax: '0',
+      total: String(subtotal),
+      paidAmount: '0',
+      note: payload.note || 'Held pharmacy POS bill',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const existing = await this.readLocalHeldSales(storeId);
+    await this.offline.cacheValue(this.heldSalesCacheKey(storeId), [heldSale, ...existing]);
+    this.heldSales = [heldSale, ...this.heldSales.filter((item) => item._id !== localId)];
+    this.clearSale();
+    this.saleSaving = false;
+    this.showPosMessage(`Sale held on this PC: ${heldSale.holdNo}.`, 'success');
+  }
+
+  private async deleteLocalHeldSale(heldSaleId: string): Promise<void> {
+    const storeId = this.currentStoreId();
+    if (!storeId) {
+      return;
+    }
+    const existing = await this.readLocalHeldSales(storeId);
+    const next = existing.filter((item) => item._id !== heldSaleId);
+    await this.offline.cacheValue(this.heldSalesCacheKey(storeId), next);
+    this.heldSales = this.heldSales.filter((item) => item._id !== heldSaleId);
   }
 
   private buildDispenseSlipReceipt(
@@ -5389,14 +5747,15 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return 0;
     }
 
-    const lineSubtotal =
-      Number(line.billQty || 0) * Number(line.unitPrice || 0);
+    const lineSubtotal = this.roundMoney(
+      Number(line.billQty || 0) * Number(line.unitPrice || 0),
+    );
     if (lineSubtotal <= 0) {
       return 0;
     }
 
     if (this.allowDiscountAnyMedicine()) {
-      return Number(lineSubtotal.toFixed(2));
+      return lineSubtotal;
     }
 
     if (!product.discountEligible) {
@@ -5409,10 +5768,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     if (product.maxDiscountType === 'percentage') {
-      return Number(((lineSubtotal * configuredValue) / 100).toFixed(2));
+      return this.roundMoney((lineSubtotal * configuredValue) / 100);
     }
 
-    return Math.min(configuredValue, lineSubtotal);
+    return Math.min(this.roundMoney(configuredValue), lineSubtotal);
   }
 
   private lineMaxDiscountPercent(index: number): number {
@@ -5439,9 +5798,13 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    const lineSubtotal =
-      Number(line.billQty || 0) * Number(line.unitPrice || 0);
-    const requestedInput = this.normalizeHalfStepValue(line.discountInput);
+    const lineSubtotal = this.roundMoney(
+      Number(line.billQty || 0) * Number(line.unitPrice || 0),
+    );
+    const requestedInput = this.normalizeDiscountInput(
+      line.discountInput,
+      line.discountType === 'percentage' ? 'percentage' : 'amount',
+    );
     const lineIndex = this.billLines.indexOf(line);
     const maxAmount =
       lineIndex >= 0 ? this.lineMaxDiscountAmount(lineIndex) : 0;
@@ -5452,17 +5815,17 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     let nextDiscountAmount = 0;
 
     if (line.discountType === 'percentage') {
-      nextInputValue = this.normalizeHalfStepValue(
+      nextInputValue = this.normalizeDiscountInput(
         Math.min(requestedInput, maxPercent),
+        'percentage',
       );
-      nextDiscountAmount = Number(
-        ((lineSubtotal * nextInputValue) / 100).toFixed(2),
-      );
+      nextDiscountAmount = this.roundMoney((lineSubtotal * nextInputValue) / 100);
     } else {
-      nextInputValue = this.normalizeHalfStepValue(
+      nextInputValue = this.normalizeDiscountInput(
         Math.min(requestedInput, maxAmount),
+        'amount',
       );
-      nextDiscountAmount = nextInputValue;
+      nextDiscountAmount = this.roundMoney(nextInputValue);
     }
 
     line.discountInput = nextInputValue;
@@ -5475,7 +5838,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
-    const nextValue = this.normalizeHalfStepValue(
+    const nextValue = this.normalizeDiscountInput(
       Math.max(
         0,
         Math.min(
@@ -5483,6 +5846,7 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
           this.lineDiscountMaxValue(index),
         ),
       ),
+      this.lineDiscountType(index),
     );
 
     line.discountInput = nextValue;
@@ -5490,15 +5854,18 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     this.refreshPaidAmount();
   }
 
-  private normalizeHalfStepValue(
+  private normalizeDiscountInput(
     value: number | string | null | undefined,
+    kind: 'percentage' | 'amount',
   ): number {
     const numeric = Number(value || 0);
     if (!Number.isFinite(numeric) || numeric <= 0) {
       return 0;
     }
 
-    return Math.round(numeric * 2) / 2;
+    return kind === 'percentage'
+      ? Math.round((numeric + Number.EPSILON) * 100) / 100
+      : this.roundMoney(numeric);
   }
 
   private formatNumber(value: unknown): string {
@@ -5577,13 +5944,6 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       if (this.paymentMethod === 'cash') {
         if (!this.cashReceivedTouched) {
           this.cashReceivedAmount = cashTarget;
-        } else {
-          this.cashReceivedAmount = String(
-            Math.max(
-              Number(this.cashReceivedAmount || 0),
-              Number(cashTarget || 0),
-            ),
-          );
         }
       } else {
         this.cashReceivedAmount = cashTarget;
@@ -6928,9 +7288,6 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const dockIndex = Number(input.getAttribute('data-kb-dock-index') || -1);
 
     if (dockIndex === 1) {
-      const next = Math.max(0, Number(this.paidAmount || 0) + step);
-      this.paidAmount = String(next);
-      this.onPaidAmountChange(this.paidAmount);
       return true;
     }
 
