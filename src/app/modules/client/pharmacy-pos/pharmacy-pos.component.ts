@@ -1303,6 +1303,8 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
       }
 
       try {
+        await this.offline.reconcileSavedQueuedSales();
+        await this.refreshPendingStockDeltas();
         const items = await this.fetchAllStoreProducts(storeId);
         if (items.length > 0) {
           // Reject live catalogs that look empty of commerce when cache already has prices/qty.
@@ -1593,7 +1595,10 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     const queuedReturns = (await this.offline.getQueuedWork('sales_return')).filter(
       (entry) => String(entry.meta?.['storeId'] || '') === storeId || !entry.meta?.['storeId'],
     );
-    if (queuedSales.length > 0 || queuedReturns.length > 0) {
+    const queuedReconciles = (await this.offline.getQueuedWork('sale_reconcile')).filter(
+      (entry) => String(entry.meta?.['storeId'] || '') === storeId || !entry.meta?.['storeId'],
+    );
+    if (queuedSales.length > 0 || queuedReturns.length > 0 || queuedReconciles.length > 0) {
       const failedBills = queuedSales
         .filter((entry) => entry.status === 'failed')
         .map((entry) => {
@@ -4856,6 +4861,35 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     const voidPayload = entry.payload as unknown as CreateSalePayload;
+    if (this.offline.online() || navigator.onLine) {
+      try {
+        const saved = await this.offline.findSavedSale(
+          voidPayload.clientSaleId || entry.localId || entry.id,
+        );
+        if (saved?._id) {
+          await this.offline.settleSavedQueuedSale(entry, saved, 'cancel');
+          await this.offline.removeQueuedWork(entry.id);
+          await this.refreshPendingStockDeltas();
+          await this.persistProductsCache();
+          this.recentSales = this.recentSales.filter(
+            (sale) => sale._id !== entry.id && sale._id !== entry.localId,
+          );
+          this.showPosMessage(
+            'Bill was already saved on the server. A return was queued so stock and payment stay correct.',
+            'success',
+          );
+          if (this.offline.online()) {
+            void this.syncOfflineWork(false);
+          }
+          return true;
+        }
+      } catch {
+        this.toastr.error('Could not check whether this bill is already saved. It stays on this counter.');
+        return false;
+      }
+    } else {
+      await this.offline.queueSaleReconcile(entry);
+    }
     const voidSale = entry.meta?.['sale'] as Sale | undefined;
     if (
       voidPayload.settlementMode !== 'ENCOUNTER' &&
@@ -4950,6 +4984,31 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     const salePayload = { ...(entry.payload as unknown as CreateSalePayload) };
+    if (await this.offline.probeApiReachable()) {
+      try {
+        const saved = await this.offline.findSavedSale(
+          salePayload.clientSaleId || entry.localId || entry.id,
+        );
+        if (saved?._id) {
+          await this.offline.queueSavedSaleReturn(entry, saved, payload);
+          await this.offline.removeQueuedWork(entry.id);
+          await this.refreshPendingStockDeltas();
+          await this.persistProductsCache();
+          this.recentSales = this.recentSales.filter(
+            (item) => item._id !== entry.id && item._id !== entry.localId,
+          );
+          this.showPosMessage(
+            'Bill was already saved on the server. The return was queued against that sale.',
+            'success',
+          );
+          void this.syncOfflineWork(false);
+          return;
+        }
+      } catch {
+        this.toastr.error('Could not check whether this bill is already saved. It stays on this counter.');
+        return;
+      }
+    }
     const sale = {
       ...((entry.meta?.['sale'] as Sale | undefined) || this.saleFromQueuedWork(entry)),
     };
@@ -5026,6 +5085,21 @@ export class PharmacyPosComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     if (!remainingItems.length) {
+      if (this.offline.online() || navigator.onLine) {
+        try {
+          const saved = await this.offline.findSavedSale(
+            salePayload.clientSaleId || entry.localId || entry.id,
+          );
+          if (saved?._id) {
+            await this.offline.settleSavedQueuedSale(entry, saved, 'cancel');
+          }
+        } catch {
+          this.toastr.error('Could not check whether this bill is already saved. It stays on this counter.');
+          return;
+        }
+      } else {
+        await this.offline.queueSaleReconcile(entry);
+      }
       await this.offline.removeQueuedWork(entry.id);
       await this.refreshPendingStockDeltas();
       await this.persistProductsCache();

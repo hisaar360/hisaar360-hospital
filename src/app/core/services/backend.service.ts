@@ -115,6 +115,10 @@ export class BackendService {
     return this.desktopAdapter.isAvailable();
   }
 
+  usesDesktopLocalSales(): boolean {
+    return this.useDesktopLocal();
+  }
+
   private desktopApiResponse<T>(data: T): ApiResponse<T> {
     return {
       success: true,
@@ -1427,6 +1431,12 @@ export class BackendService {
     );
   }
 
+  getSaleByClientId(clientSaleId: string): Observable<Sale> {
+    return this.get<Sale>(
+      `${CONFIG.sales}/by-client/${encodeURIComponent(clientSaleId)}`,
+    ).pipe(map((response) => this.unwrapData(response)));
+  }
+
   getMaxCounterBillSeq(storeId: string): Observable<{ storeId: string; maxSeq: number; counterBillNo: string | null }> {
     return this.get<{ storeId: string; maxSeq: number; counterBillNo: string | null }>(
       `${CONFIG.sales}/counter-bill-seq`,
@@ -1526,6 +1536,12 @@ export class BackendService {
     return this.get<PaginatedResponse<SalesReturn>>(CONFIG.returns.sales, params).pipe(
       map((response) => this.unwrapData(response))
     );
+  }
+
+  getSalesReturnByClientId(clientReturnId: string): Observable<SalesReturn> {
+    return this.get<SalesReturn>(
+      `${CONFIG.returns.sales}/by-client/${encodeURIComponent(clientReturnId)}`,
+    ).pipe(map((response) => this.unwrapData(response)));
   }
 
   getDashboardReport(params?: Record<string, unknown>): Observable<Record<string, unknown>> {

@@ -6,6 +6,7 @@ import {
   Appointment,
   CreateSalePayload,
   Sale,
+  SaleItem,
   Sale as CreateSaleResponseSale,
   CreateSalesReturnPayload,
   Patient,
@@ -20,6 +21,13 @@ import {
   sanitizeSalePayload,
   sanitizeSalesReturnPayload,
 } from '../../shared/utils/pos-sync-payload.util';
+import {
+  alignedReturnTotal,
+  cappedReturnRefund,
+  recoveryClientReturnId,
+  remainingPaidAfterReturns,
+  shortfallReturnItems,
+} from '../../shared/utils/pos-sale-recovery.util';
 import { isDesktopApiUnreachable, isHisaarDesktop } from '../desktop/desktop-bridge';
 import { BackendService } from './backend.service';
 
@@ -28,6 +36,7 @@ export type MooliOfflineEntity =
   | 'appointment'
   | 'prescription'
   | 'sale'
+  | 'sale_reconcile'
   | 'sales_return'
   | 'appointment_fee';
 export type MooliOfflineOperation = 'create' | 'update' | 'status';
@@ -294,6 +303,11 @@ export class MooliOfflineService {
         if (String(payload.storeId || '') !== String(storeId)) {
           continue;
         }
+        // A mapped sale is already in the server catalog. Counting it again
+        // would subtract the same qty twice after a live stock reload.
+        if (entry.localId && (await this.getSyncedRemoteId(entry.localId))) {
+          continue;
+        }
         for (const item of payload.items || []) {
           const productId = String(item.productId || '');
           const qty = Number(item.qty || 0);
@@ -421,18 +435,19 @@ export class MooliOfflineService {
           return;
         }
         await this.removeQueuedWork(entry.id);
+        await this.syncNewlyQueuedReturns();
         outcome = { synced: true, invoiceNo: result.invoiceNo, error: null };
       } catch (error) {
         const message = this.errorMessage(error);
-        const networkFailure = this.isNetworkFailure(error);
+        const transient = this.isTransientSyncFailure(error);
         await this.updateQueuedWork(entry.id, {
-          status: networkFailure || !this.online() ? 'queued' : 'failed',
-          error: networkFailure ? SERVER_UNREACHABLE : message,
+          status: transient || !this.online() ? 'queued' : 'failed',
+          error: this.isNetworkFailure(error) ? SERVER_UNREACHABLE : message,
         });
         outcome = {
           synced: false,
           invoiceNo: null,
-          error: networkFailure ? SERVER_UNREACHABLE : message,
+          error: this.isNetworkFailure(error) ? SERVER_UNREACHABLE : message,
         };
       } finally {
         await this.refreshCounts();
@@ -474,6 +489,7 @@ export class MooliOfflineService {
     this.syncingSignal.set(true);
     let syncedCount = 0;
     let failedCount = 0;
+    let stoppedOffline = false;
     const errors: string[] = [];
 
     for (const original of entries) {
@@ -521,6 +537,14 @@ export class MooliOfflineService {
             return;
           }
 
+          if (this.isIdempotencyInProgress(error)) {
+            await this.updateQueuedWork(entry.id, {
+              status: 'queued',
+              error: message,
+            });
+            return;
+          }
+
           failedCount += 1;
           errors.push(message);
           await this.updateQueuedWork(entry.id, {
@@ -537,8 +561,16 @@ export class MooliOfflineService {
         this.activeEntries.delete(entry.id);
       }
       if (stopAfterOffline) {
+        stoppedOffline = true;
         break;
       }
+    }
+
+    if (!stoppedOffline) {
+      const extra = await this.syncNewlyQueuedReturns();
+      syncedCount += extra.syncedCount;
+      failedCount += extra.failedCount;
+      errors.push(...extra.errors);
     }
 
     this.syncingSignal.set(false);
@@ -583,6 +615,11 @@ export class MooliOfflineService {
 
     if (entry.entity === 'sale') {
       await this.syncSaleEntry(entry);
+      return;
+    }
+
+    if (entry.entity === 'sale_reconcile') {
+      await this.syncSaleReconcileEntry(entry);
       return;
     }
 
@@ -645,7 +682,39 @@ export class MooliOfflineService {
           : await this.resolveOptionalLocalId(payload.encounterId);
     }
     const sanitized = sanitizeSalePayload(payload);
+    const saved = await this.findSavedSale(sanitized.clientSaleId);
+    if (saved?._id) {
+      await this.acceptSavedSale(entry, sanitized, saved);
+      return { invoiceNo: saved.invoiceNo || null, localOnly: false };
+    }
 
+    try {
+      return await this.postQueuedSale(entry, sanitized);
+    } catch (error) {
+      if (!this.isDuplicateSaleConflict(error)) {
+        throw error;
+      }
+      const replayed = await this.findSavedSale(sanitized.clientSaleId);
+      if (replayed?._id) {
+        await this.acceptSavedSale(entry, sanitized, replayed);
+        return { invoiceNo: replayed.invoiceNo || null, localOnly: false };
+      }
+      if (!this.isDuplicateCounterBill(error)) {
+        throw error;
+      }
+      const nextBillNo = await this.reassignCounterBillNo(sanitized.storeId);
+      const retried = sanitizeSalePayload({ ...sanitized, counterBillNo: nextBillNo });
+      await this.updateQueuedWork(entry.id, {
+        payload: { ...(entry.payload as object), counterBillNo: nextBillNo },
+      });
+      return this.postQueuedSale(entry, retried);
+    }
+  }
+
+  private async postQueuedSale(
+    entry: MooliQueuedWork,
+    sanitized: CreateSalePayload,
+  ): Promise<{ invoiceNo: string | null; localOnly: boolean }> {
     const response = await firstValueFrom(
       this.backend.createSale(sanitized, {
         idempotencyKey: this.retryIdempotencyKey(entry),
@@ -656,23 +725,315 @@ export class MooliOfflineService {
       | undefined;
     const localOnly = Boolean(sale?.localOnly || sale?.syncState === 'pending');
     const invoiceNo = sale?.invoiceNo || null;
-    if (!localOnly && entry.localId && sale?._id) {
-      await this.cacheValue(this.idMapKey(entry.localId), sale._id);
-      await this.rewriteQueuedReturnSaleId(entry.localId, sale._id);
-      if (invoiceNo) {
-        await this.cacheValue(this.invoiceMapKey(entry.localId), invoiceNo);
-        await this.cacheValue(this.invoiceMapKey(entry.id), invoiceNo);
-      }
-      if (sanitized.counterBillNo) {
-        await this.cacheValue(this.counterBillMapKey(sanitized.counterBillNo), {
-          localId: entry.localId,
-          serverId: sale._id,
-          invoiceNo,
-          counterBillNo: sanitized.counterBillNo,
-        });
-      }
+    if (!localOnly && sale?._id) {
+      await this.rememberSyncedSale(entry, sanitized, sale);
     }
     return { invoiceNo, localOnly };
+  }
+
+  /**
+   * Offline cancel cannot know whether the sale already reached the server.
+   * Keep a reconcile row so reconnect can return that sale instead of losing it.
+   */
+  async queueSaleReconcile(entry: MooliQueuedWork): Promise<void> {
+    const payload = entry.payload as unknown as CreateSalePayload;
+    const clientSaleId = String(payload.clientSaleId || entry.localId || entry.id).trim();
+    const localSaleId = String(entry.localId || entry.id);
+    const existing = (await this.getQueuedWork('sale_reconcile')).some((item) => {
+      const queued = item.payload as { clientSaleId?: string; localSaleId?: string };
+      return queued.clientSaleId === clientSaleId || queued.localSaleId === localSaleId;
+    });
+    if (existing || !clientSaleId) {
+      return;
+    }
+    const id = this.buildLocalId('sale');
+    await this.enqueueWork({
+      id: `reconcile-${id}`,
+      entity: 'sale_reconcile',
+      operation: 'create',
+      localId: localSaleId,
+      payload: {
+        clientSaleId,
+        localSaleId,
+        storeId: payload.storeId,
+      },
+      meta: {
+        storeId: payload.storeId,
+        sale: entry.meta?.['sale'],
+      },
+    });
+  }
+
+  /** Map queued sales that already exist on the server before live stock is applied. */
+  async reconcileSavedQueuedSales(): Promise<void> {
+    if (this.backend.usesDesktopLocalSales() || !(await this.probeApiReachable())) {
+      return;
+    }
+    const sales = await this.getQueuedWork('sale');
+    for (const entry of sales) {
+      const payload = entry.payload as unknown as CreateSalePayload;
+      try {
+        const saved = await this.findSavedSale(payload.clientSaleId || entry.localId || entry.id);
+        if (!saved?._id) {
+          continue;
+        }
+        await this.acceptSavedSale(entry, sanitizeSalePayload({
+          ...payload,
+          clientSaleId: payload.clientSaleId || entry.localId || entry.id,
+        }), saved);
+        await this.removeQueuedWork(entry.id);
+      } catch {
+        // Leave the queued sale in place if the lookup cannot finish.
+      }
+    }
+    const reconciles = await this.getQueuedWork('sale_reconcile');
+    for (const entry of reconciles) {
+      try {
+        await this.syncSaleReconcileEntry(entry);
+        await this.removeQueuedWork(entry.id);
+      } catch {
+        // Keep the reconcile row until the server can be checked.
+      }
+    }
+  }
+
+  private async syncSaleReconcileEntry(entry: MooliQueuedWork): Promise<void> {
+    const payload = entry.payload as {
+      clientSaleId?: string;
+      localSaleId?: string;
+    };
+    const saved = await this.findSavedSale(payload.clientSaleId || entry.localId);
+    if (!saved?._id) {
+      return;
+    }
+    const localSaleId = String(payload.localSaleId || entry.localId || entry.id);
+    await this.rememberSyncedSale(
+      { ...entry, localId: localSaleId },
+      sanitizeSalePayload({
+        storeId: saved.storeId,
+        saleDate: saved.saleDate,
+        items: saved.items,
+        clientSaleId: payload.clientSaleId,
+      }),
+      saved,
+    );
+    await this.enqueueRecoveryReturn(
+      { ...entry, localId: localSaleId },
+      saved,
+      [],
+      String(payload.clientSaleId || localSaleId),
+      'cancel',
+    );
+  }
+
+  async findSavedSale(clientSaleId?: string | null): Promise<Sale | null> {
+    const id = String(clientSaleId || '').trim();
+    if (!id || id.length < 8 || this.backend.usesDesktopLocalSales()) {
+      return null;
+    }
+    try {
+      return await firstValueFrom(this.backend.getSaleByClientId(id));
+    } catch (error) {
+      const status = Number((error as { status?: number } | null)?.status ?? 0);
+      if (status === 404 || status === 400) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** Sale already exists on the server. Queue the cashier return against that saved bill. */
+  async queueSavedSaleReturn(
+    entry: MooliQueuedWork,
+    serverSale: Sale,
+    returnPayload: CreateSalesReturnPayload,
+  ): Promise<void> {
+    const payload = entry.payload as unknown as CreateSalePayload;
+    const clientSaleId = String(payload.clientSaleId || entry.localId || entry.id);
+    await this.rememberSyncedSale(
+      entry,
+      sanitizeSalePayload({ ...payload, clientSaleId }),
+      serverSale,
+    );
+    const clientReturnId =
+      String(returnPayload.clientReturnId || '').trim() || recoveryClientReturnId(clientSaleId, 'edit');
+    const alreadyQueued = (await this.getQueuedWork('sales_return')).some((queued) => {
+      const queuedPayload = queued.payload as unknown as CreateSalesReturnPayload;
+      return String(queuedPayload.clientReturnId || '') === clientReturnId;
+    });
+    if (alreadyQueued) {
+      return;
+    }
+    const localId = this.buildLocalId('sales_return');
+    await this.enqueueWork({
+      id: localId,
+      entity: 'sales_return',
+      operation: 'create',
+      localId,
+      payload: sanitizeSalesReturnPayload(
+        {
+          ...returnPayload,
+          saleId: serverSale._id,
+          clientReturnId,
+        },
+        serverSale,
+      ),
+      idempotencyKey: clientReturnId,
+      meta: {
+        storeId: serverSale.storeId,
+        saleInvoiceNo: serverSale.invoiceNo,
+        localSaleId: entry.localId || entry.id,
+      },
+    });
+  }
+
+  async settleSavedQueuedSale(
+    entry: MooliQueuedWork,
+    serverSale: Sale,
+    kind: 'edit' | 'cancel' = 'cancel',
+  ): Promise<void> {
+    const payload = entry.payload as unknown as CreateSalePayload;
+    const clientSaleId = String(payload.clientSaleId || entry.localId || entry.id);
+    await this.rememberSyncedSale(entry, sanitizeSalePayload({ ...payload, clientSaleId }), serverSale);
+    const localItems =
+      kind === 'cancel' ? [] : ((payload.items || []) as SaleItem[]);
+    await this.enqueueRecoveryReturn(entry, serverSale, localItems, clientSaleId, kind);
+  }
+
+  private async acceptSavedSale(
+    entry: MooliQueuedWork,
+    sanitized: CreateSalePayload,
+    serverSale: Sale,
+  ): Promise<void> {
+    await this.rememberSyncedSale(entry, sanitized, serverSale);
+    await this.enqueueRecoveryReturn(
+      entry,
+      serverSale,
+      sanitized.items || [],
+      String(sanitized.clientSaleId || entry.localId || entry.id),
+      'edit',
+    );
+  }
+
+  private async rememberSyncedSale(
+    entry: MooliQueuedWork,
+    sanitized: CreateSalePayload,
+    sale: { _id?: string; invoiceNo?: string | null; counterBillNo?: string | null },
+  ): Promise<void> {
+    if (!entry.localId || !sale._id) {
+      return;
+    }
+    await this.cacheValue(this.idMapKey(entry.localId), sale._id);
+    await this.rewriteQueuedReturnSaleId(entry.localId, sale._id);
+    const invoiceNo = sale.invoiceNo || null;
+    if (invoiceNo) {
+      await this.cacheValue(this.invoiceMapKey(entry.localId), invoiceNo);
+      await this.cacheValue(this.invoiceMapKey(entry.id), invoiceNo);
+    }
+    const counterBillNo = sale.counterBillNo || sanitized.counterBillNo;
+    if (counterBillNo) {
+      await this.cacheValue(this.counterBillMapKey(counterBillNo), {
+        localId: entry.localId,
+        serverId: sale._id,
+        invoiceNo,
+        counterBillNo,
+      });
+    }
+  }
+
+  private async enqueueRecoveryReturn(
+    entry: MooliQueuedWork,
+    serverSale: Sale,
+    localItems: SaleItem[],
+    clientSaleId: string,
+    kind: 'edit' | 'cancel',
+  ): Promise<void> {
+    if (serverSale.status === 'cancelled') {
+      return;
+    }
+    const previous = await this.listReturnsForSale(serverSale._id);
+    const remaining = remainingQtyForSaleLines(serverSale.items || [], previous);
+    const items = shortfallReturnItems(serverSale, localItems)
+      .map((item) => {
+        const index = Number(item.saleItemIndex);
+        const room = Number.isInteger(index) ? Math.max(remaining[index] || 0, 0) : 0;
+        return { ...item, qty: Math.min(Number(item.qty || 0), room) };
+      })
+      .filter((item) => Number(item.qty || 0) > 0);
+    if (!items.length) {
+      return;
+    }
+    const clientReturnId = recoveryClientReturnId(clientSaleId, kind);
+    const existing = await this.findExistingSalesReturn(serverSale._id, clientReturnId);
+    if (existing?._id) {
+      return;
+    }
+    const alreadyQueued = (await this.getQueuedWork('sales_return')).some((queued) => {
+      const payload = queued.payload as unknown as CreateSalesReturnPayload;
+      return String(payload.clientReturnId || '') === clientReturnId;
+    });
+    if (alreadyQueued) {
+      return;
+    }
+    const refundAmount = cappedReturnRefund(
+      null,
+      alignedReturnTotal(serverSale, items),
+      remainingPaidAfterReturns(serverSale, previous),
+    );
+    const localId = this.buildLocalId('sales_return');
+    await this.enqueueWork({
+      id: localId,
+      entity: 'sales_return',
+      operation: 'create',
+      localId,
+      payload: sanitizeSalesReturnPayload(
+        {
+          saleId: serverSale._id,
+          returnDate: new Date().toISOString(),
+          items,
+          refundAmount,
+          paymentMethod: refundAmount > 0 ? 'cash' : undefined,
+          registerSessionId: serverSale.registerSessionId || undefined,
+          clientReturnId,
+        },
+        serverSale,
+      ),
+      idempotencyKey: clientReturnId,
+      meta: {
+        storeId: serverSale.storeId,
+        saleInvoiceNo: serverSale.invoiceNo,
+        localSaleId: entry.localId || entry.id,
+      },
+    });
+  }
+
+  private async reassignCounterBillNo(storeId: string): Promise<string> {
+    try {
+      const remote = await firstValueFrom(this.backend.getMaxCounterBillSeq(storeId));
+      await this.seedCounterBillSeq(storeId, Number(remote?.maxSeq || 0));
+    } catch {
+      // Keep the local sequence if the server max cannot be read.
+    }
+    return this.nextCounterBillNo(storeId);
+  }
+
+  private isDuplicateSaleConflict(error: unknown): boolean {
+    const status = Number((error as { status?: number } | null)?.status ?? 0);
+    const code = this.errorCode(error);
+    const message = this.errorMessage(error).toLowerCase();
+    return (
+      status === 409 &&
+      (code === 'DuplicateKeyError' ||
+        code === 'IDEMPOTENCY_CONFLICT' ||
+        message.includes('duplicate') ||
+        message.includes('counterbillno') ||
+        message.includes('clientsaleid'))
+    );
+  }
+
+  private isDuplicateCounterBill(error: unknown): boolean {
+    const message = this.errorMessage(error).toLowerCase();
+    return message.includes('counterbillno') || message.includes('counter bill');
   }
 
   /**
@@ -738,6 +1099,55 @@ export class MooliOfflineService {
     return status === 0 || status === 502 || status === 503 || status === 504;
   }
 
+  private isTransientSyncFailure(error: unknown): boolean {
+    return this.isNetworkFailure(error) || this.isIdempotencyInProgress(error);
+  }
+
+  private isIdempotencyInProgress(error: unknown): boolean {
+    const code = this.errorCode(error);
+    const message = this.errorMessage(error).toLowerCase();
+    return code === 'IDEMPOTENCY_IN_PROGRESS' || message.includes('already in progress');
+  }
+
+  private errorCode(error: unknown): string {
+    const value = error as { error?: { error?: string; errorCode?: string } };
+    return String(value?.error?.error || value?.error?.errorCode || '');
+  }
+
+  private async syncNewlyQueuedReturns(): Promise<{
+    syncedCount: number;
+    failedCount: number;
+    errors: string[];
+  }> {
+    let syncedCount = 0;
+    let failedCount = 0;
+    const errors: string[] = [];
+    const entries = (await this.getQueuedWork('sales_return')).filter(
+      (entry) => entry.status === 'queued',
+    );
+    for (const entry of entries) {
+      try {
+        await this.updateQueuedWork(entry.id, { status: 'syncing', error: undefined });
+        await this.syncSalesReturnEntry(entry);
+        await this.removeQueuedWork(entry.id);
+        syncedCount += 1;
+      } catch (error) {
+        const message = this.errorMessage(error);
+        if (message.startsWith('Waiting for ') || this.isTransientSyncFailure(error) || !this.online()) {
+          await this.updateQueuedWork(entry.id, {
+            status: 'queued',
+            error: this.isNetworkFailure(error) ? SERVER_UNREACHABLE : message,
+          });
+          continue;
+        }
+        failedCount += 1;
+        errors.push(message);
+        await this.updateQueuedWork(entry.id, { status: 'failed', error: message });
+      }
+    }
+    return { syncedCount, failedCount, errors };
+  }
+
   private async syncSalesReturnEntry(entry: MooliQueuedWork): Promise<void> {
     const raw = {
       ...(entry.payload as unknown as CreateSalesReturnPayload),
@@ -773,7 +1183,21 @@ export class MooliOfflineService {
         }
         return;
       }
-      payload = sanitizeSalesReturnPayload(raw, sale);
+      const sanitized = sanitizeSalesReturnPayload(raw, sale);
+      payload = {
+        ...sanitized,
+        refundAmount: cappedReturnRefund(
+          sanitized.refundAmount,
+          alignedReturnTotal(
+            sale,
+            (sanitized.items || []).map((item) => ({
+              saleItemIndex: item.saleItemIndex,
+              qty: Number(item.qty || 0),
+            })),
+          ),
+          remainingPaidAfterReturns(sale, previous),
+        ),
+      };
     }
     const salesReturn = await firstValueFrom(
       this.backend.createSalesReturn(payload, {
@@ -787,17 +1211,22 @@ export class MooliOfflineService {
   }
 
   private async findExistingSalesReturn(
-    saleId: string,
+    _saleId: string,
     clientReturnId?: string,
   ): Promise<SalesReturn | null> {
     const id = String(clientReturnId || '').trim();
-    if (!id) {
+    if (!id || id.length < 8 || this.backend.usesDesktopLocalSales()) {
       return null;
     }
-    const items = await this.listReturnsForSale(saleId);
-    return (
-      items.find((item) => String(item.clientReturnId || '') === id) || null
-    );
+    try {
+      return await firstValueFrom(this.backend.getSalesReturnByClientId(id));
+    } catch (error) {
+      const status = Number((error as { status?: number } | null)?.status ?? 0);
+      if (status === 404 || status === 400) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   private async listReturnsForSale(saleId: string): Promise<SalesReturn[]> {
@@ -806,8 +1235,11 @@ export class MooliOfflineService {
         this.backend.listSalesReturns({ saleId, limit: 100 }),
       );
       return result.items || [];
-    } catch {
-      return [];
+    } catch (error) {
+      if (this.isNetworkFailure(error)) {
+        throw error;
+      }
+      throw new Error('Waiting for return history.');
     }
   }
 
@@ -862,10 +1294,16 @@ export class MooliOfflineService {
       throw new Error('Return quantity exceeds sold quantity. Remaining 0.');
     }
 
+    const refundAmount = cappedReturnRefund(
+      payload.refundAmount,
+      alignedReturnTotal(sale, items),
+      remainingPaidAfterReturns(sale, previous),
+    );
     return sanitizeSalesReturnPayload(
       {
         ...payload,
         items,
+        refundAmount,
       },
       sale,
     );
@@ -1021,8 +1459,9 @@ export class MooliOfflineService {
       appointment: 2,
       prescription: 3,
       sale: 4,
-      sales_return: 5,
-      appointment_fee: 6,
+      sale_reconcile: 5,
+      sales_return: 6,
+      appointment_fee: 7,
     };
 
     return [...entries].sort((first, second) => {

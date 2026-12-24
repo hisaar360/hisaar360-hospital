@@ -96,10 +96,6 @@
                     (click)="syncOfflineWork()">
                     <i class="fa" [ngClass]="offline.syncing() ? 'fa-spinner fa-spin' : 'fa-refresh'"></i>
                 </button>
-                <span class="storepos-offline-tip" *ngIf="!offline.online()"
-                    data-tooltip="Using more than one counter offline can cause stock problems when syncing.">
-                    If internet is not working, use only one counter to make sales.
-                </span>
                 <a [routerLink]="['/pharmacy']" class="storepos-icon-btn" aria-label="Back to pharmacy"
                     data-tour="pos-back"
                     data-tooltip="Go back to Pharmacy queue / dashboard">
